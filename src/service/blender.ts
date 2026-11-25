@@ -1,4 +1,12 @@
 import { connect } from "node:net";
+import type { HolonSpec } from "./workflow-guards.js";
+
+export interface SceneSummaryOptions {
+  scopeNodeId?: string;
+  objectOffset?: number;
+  graphNodes?: { id: string; parentId: string | null; blenderObjectNames: string[] }[];
+  holons?: { holonId: string; nodeId: string }[];
+}
 
 export class BlenderClient {
   constructor(
@@ -40,23 +48,136 @@ export class BlenderClient {
       socket.once("timeout", () => fail(new Error("Blender operation timed out.")));
       socket.once("error", fail);
       socket.once("end", () => reject(new Error("Blender disconnected before returning a result.")));
+      socket.once("close", () => reject(new Error("Blender disconnected before returning a result.")));
     });
   }
 }
 
-export function sceneSummaryCode(): string {
+export function sceneSummaryCode(options: SceneSummaryOptions = {}): string {
+  const offset = Math.max(0, Math.trunc(options.objectOffset ?? 0));
+  const scopeNodeId = options.scopeNodeId ?? null;
+  const graphNodes = options.graphNodes ?? [];
+  const holons = options.holons ?? [];
   return `
+import json as _summary_json
+from mathutils import Vector as _SummaryVector, Matrix as _SummaryMatrix
 bpy.context.view_layer.update()
+_summary_graph = _summary_json.loads(${JSON.stringify(JSON.stringify(graphNodes))})
+_summary_holons = _summary_json.loads(${JSON.stringify(JSON.stringify(holons))})
+_summary_scope = _summary_json.loads(${JSON.stringify(JSON.stringify(scopeNodeId))})
+_summary_offset = ${offset}
+_summary_parent_by_id = {n["id"]: n["parentId"] for n in _summary_graph}
+_summary_name_to_node = {name: n["id"] for n in _summary_graph for name in n.get("blenderObjectNames", [])}
+_summary_holon_node = {h["holonId"]: h["nodeId"] for h in _summary_holons}
+_summary_node_holon = {h["nodeId"]: h["holonId"] for h in _summary_holons}
+
+def _summary_resolve_node_id(obj):
+    cur = obj
+    seen = set()
+    while cur is not None and cur.as_pointer() not in seen:
+        seen.add(cur.as_pointer())
+        tag = cur.get("scene_node_id")
+        if isinstance(tag, str) and tag:
+            return tag
+        if cur.name in _summary_name_to_node:
+            return _summary_name_to_node[cur.name]
+        cur = cur.parent
+    return None
+
+def _summary_ancestor_chain(node_id):
+    if not node_id:
+        return []
+    chain = []
+    cur = node_id
+    if "::" in cur:
+        prefix = cur.split("::", 1)[0]
+        chain.append(cur)
+        cur = _summary_holon_node.get(prefix)
+    seen = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        chain.append(cur)
+        cur = _summary_parent_by_id.get(cur)
+    return chain
+
+def _summary_world_points(obj):
+    if obj.hide_render:
+        return []
+    if obj.type == "MESH":
+        return [obj.matrix_world @ _SummaryVector(corner) for corner in obj.bound_box]
+    if obj.type == "EMPTY" and obj.instance_type == "COLLECTION" and obj.instance_collection is not None:
+        col = obj.instance_collection
+        base = obj.matrix_world @ _SummaryMatrix.Translation(-_SummaryVector(col.instance_offset))
+        pts = []
+        for proto in col.all_objects:
+            if proto.type == "MESH" and not proto.hide_render:
+                mat = base @ proto.matrix_world
+                pts.extend(mat @ _SummaryVector(corner) for corner in proto.bound_box)
+        return pts
+    return []
+
+_summary_node_bounds = {}
+for _obj in bpy.context.scene.objects:
+    _nid = _summary_resolve_node_id(_obj)
+    if not _nid:
+        continue
+    _pts = _summary_world_points(_obj)
+    if not _pts:
+        continue
+    _lo = [min(p[i] for p in _pts) for i in range(3)]
+    _hi = [max(p[i] for p in _pts) for i in range(3)]
+    for _aid in _summary_ancestor_chain(_nid):
+        _entry = _summary_node_bounds.get(_aid)
+        if _entry is None:
+            _summary_node_bounds[_aid] = {"min": list(_lo), "max": list(_hi), "objectCount": 1}
+        else:
+            _entry["min"] = [min(_entry["min"][i], _lo[i]) for i in range(3)]
+            _entry["max"] = [max(_entry["max"][i], _hi[i]) for i in range(3)]
+            _entry["objectCount"] += 1
+
+def _summary_in_scope(obj):
+    if _summary_scope is None:
+        return True
+    nid = _summary_resolve_node_id(obj)
+    if not nid:
+        return False
+    if _summary_scope in _summary_ancestor_chain(nid):
+        return True
+    holon_prefix = _summary_node_holon.get(_summary_scope)
+    return bool(holon_prefix and nid.startswith(holon_prefix + "::"))
+
+_summary_candidates = [o for o in bpy.context.scene.objects if _summary_in_scope(o)]
+def _summary_priority(obj):
+    is_key = (
+        obj.type in {"CAMERA", "LIGHT"}
+        or obj.get("scene_landmark_id") is not None
+        or obj.get("scene_port_id") is not None
+        or bool(obj.get("scene_substrate_patch"))
+        or obj.parent is None
+    )
+    return 0 if is_key else 1
+
+_summary_ordered = sorted(enumerate(_summary_candidates), key=lambda pair: (_summary_priority(pair[1]), pair[0]))
+_summary_ordered_objs = [pair[1] for pair in _summary_ordered]
+_summary_page = _summary_ordered_objs[_summary_offset:_summary_offset + 300]
+
 result = {
     "blenderVersion": bpy.app.version_string,
     "objectCount": len(bpy.context.scene.objects),
-    "inventoryTruncated": len(bpy.context.scene.objects) > 300,
+    "filteredObjectCount": len(_summary_ordered_objs),
+    "objectOffset": _summary_offset,
+    "inventoryTruncated": (_summary_offset + 300) < len(_summary_ordered_objs),
+    "nodeBounds": _summary_node_bounds,
     "objects": [{"name": obj.name, "type": obj.type,
-                 "sceneNodeId": obj.get("scene_node_id"), "parent": obj.parent.name if obj.parent else None,
+                 "sceneNodeId": obj.get("scene_node_id"),
+                 "sceneRole": obj.get("scene_role"),
+                 "portId": obj.get("scene_port_id"),
+                 "landmarkId": obj.get("scene_landmark_id"),
+                 "parent": obj.parent.name if obj.parent else None,
                  "location": list(obj.location), "dimensions": list(obj.dimensions),
                  "matrixWorld": [list(row) for row in obj.matrix_world],
                  "materials": [slot.material.name if slot.material else None for slot in obj.material_slots]}
-                for obj in bpy.context.scene.objects][:300],
+                for obj in _summary_page],
     "camera": bpy.context.scene.camera.name if bpy.context.scene.camera else None,
     "world": bpy.context.scene.world.name if bpy.context.scene.world else None,
     "lights": [{"name": o.name, "type": o.data.type, "energy": o.data.energy, "color": list(o.data.color)} for o in bpy.context.scene.objects if o.type == 'LIGHT'],
@@ -64,6 +185,164 @@ result = {
     "viewTransform": bpy.context.scene.view_settings.view_transform,
     "resolution": [bpy.context.scene.render.resolution_x, bpy.context.scene.render.resolution_y]
 }`;
+}
+
+export function inspectSummaryCode(blendPath: string, options: SceneSummaryOptions = {}): string {
+  return `
+bpy.ops.wm.open_mainfile(filepath=${JSON.stringify(blendPath)})
+${sceneSummaryCode(options)}
+`;
+}
+
+export function substrateGuardCode(patchObjectName = "Substrate_Reference_Patch"): [string, string] {
+  return [`
+import hashlib as _sub_hashlib, json as _sub_json
+from array import array as _sub_array
+def _sub_capture(name):
+    obj = bpy.context.scene.objects.get(name)
+    if obj is None or obj.type != "MESH" or not obj.get("scene_substrate_patch"):
+        return None
+    mesh = obj.data
+    coords = _sub_array("f", [0.0]) * (len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", coords)
+    loops = _sub_array("i", [0]) * len(mesh.loops)
+    mesh.loops.foreach_get("vertex_index", loops)
+    polys = _sub_array("i", [0]) * len(mesh.polygons)
+    mesh.polygons.foreach_get("loop_total", polys)
+    geom_hash = _sub_hashlib.sha256(memoryview(coords)).hexdigest() + ":" + _sub_hashlib.sha256(memoryview(loops)).hexdigest() + ":" + _sub_hashlib.sha256(memoryview(polys)).hexdigest()
+    mat_world = [[round(float(v), 6) for v in row] for row in obj.matrix_world]
+    mods = [(m.name, m.type) for m in obj.modifiers]
+    return _sub_json.dumps([obj.name, bool(obj.hide_render), mat_world, len(mesh.vertices), len(mesh.polygons), geom_hash, mods], sort_keys=True)
+bpy.context.view_layer.update()
+_sub_patch_name = ${JSON.stringify(patchObjectName)}
+_sub_before = _sub_capture(_sub_patch_name)
+if _sub_before is None:
+    raise RuntimeError("Substrate violation: missing read-only " + _sub_patch_name)
+`, `
+bpy.context.view_layer.update()
+_sub_after = _sub_capture(_sub_patch_name)
+if _sub_after != _sub_before:
+    raise RuntimeError("Substrate violation: " + _sub_patch_name + " is read-only and cannot be modified, moved, or deleted.")
+`];
+}
+
+export function holonInspectionCode(holon: HolonSpec, patchObjectName = "Substrate_Reference_Patch"): string {
+  return `
+import json as _holon_json
+import math as _holon_math
+from mathutils import Vector as _HolonVector, Matrix as _HolonMatrix
+_holon_spec = _holon_json.loads(${JSON.stringify(JSON.stringify({
+    worldBounds: holon.worldBounds,
+    localOrigin: holon.localOrigin,
+    ports: holon.ports ?? [],
+    patchObjectName,
+  }))})
+_holon_origin = _HolonVector(_holon_spec["localOrigin"])
+_holon_bmin = [float(v) for v in _holon_spec["worldBounds"]["min"]]
+_holon_bmax = [float(v) for v in _holon_spec["worldBounds"]["max"]]
+_holon_tol = [0.5, 0.5, 1.0]
+_holon_deps = bpy.context.evaluated_depsgraph_get()
+_holon_violations = []
+_holon_union_min = None
+_holon_union_max = None
+
+for _hobj in bpy.context.scene.objects:
+    if _hobj.hide_render or _hobj.name == _holon_spec["patchObjectName"] or _hobj.get("scene_substrate_patch") or _hobj.get("scene_role") == "background_envelope":
+        continue
+    _hpts = []
+    if _hobj.type == "MESH":
+        _heval = _hobj.evaluated_get(_holon_deps)
+        _hmesh = _heval.to_mesh()
+        try:
+            if _hmesh is not None and len(_hmesh.vertices) > 0:
+                _hmw = _hobj.matrix_world
+                if len(_hmesh.vertices) <= 25000:
+                    _hpts = [(_hmw @ v.co) + _holon_origin for v in _hmesh.vertices]
+                else:
+                    _hpts = [(_hmw @ _HolonVector(c)) + _holon_origin for c in _heval.bound_box]
+        finally:
+            _heval.to_mesh_clear()
+    elif _hobj.type == "EMPTY" and _hobj.instance_type == "COLLECTION" and _hobj.instance_collection is not None:
+        _hcol = _hobj.instance_collection
+        _hbase = _hobj.matrix_world @ _HolonMatrix.Translation(-_HolonVector(_hcol.instance_offset))
+        for _hproto in _hcol.all_objects:
+            if _hproto.type == "MESH" and not _hproto.hide_render:
+                _hpmat = _hbase @ _hproto.matrix_world
+                _hpts.extend((_hpmat @ _HolonVector(c)) + _holon_origin for c in _hproto.bound_box)
+    if not _hpts:
+        continue
+    _omin = [min(p[i] for p in _hpts) for i in range(3)]
+    _omax = [max(p[i] for p in _hpts) for i in range(3)]
+    if _holon_union_min is None:
+        _holon_union_min = list(_omin)
+        _holon_union_max = list(_omax)
+    else:
+        _holon_union_min = [min(_holon_union_min[i], _omin[i]) for i in range(3)]
+        _holon_union_max = [max(_holon_union_max[i], _omax[i]) for i in range(3)]
+    for _axis_idx, _axis_name in enumerate(("x", "y", "z")):
+        if _omin[_axis_idx] < _holon_bmin[_axis_idx] - _holon_tol[_axis_idx]:
+            _holon_violations.append({
+                "objectName": _hobj.name,
+                "axis": _axis_name,
+                "direction": "min",
+                "excess": round((_holon_bmin[_axis_idx] - _holon_tol[_axis_idx]) - _omin[_axis_idx], 4),
+            })
+        if _omax[_axis_idx] > _holon_bmax[_axis_idx] + _holon_tol[_axis_idx]:
+            _holon_violations.append({
+                "objectName": _hobj.name,
+                "axis": _axis_name,
+                "direction": "max",
+                "excess": round(_omax[_axis_idx] - (_holon_bmax[_axis_idx] + _holon_tol[_axis_idx]), 4),
+            })
+
+result["holonBoundsCheck"] = {
+    "status": "failed" if _holon_violations else ("passed" if _holon_union_min is not None else "empty"),
+    "worldBounds": _holon_spec["worldBounds"],
+    "measuredWorldBounds": {"min": [round(v, 4) for v in _holon_union_min], "max": [round(v, 4) for v in _holon_union_max]} if _holon_union_min is not None else None,
+    "tolerance": _holon_tol,
+    "violations": _holon_violations,
+}
+
+_holon_port_checks = []
+for _port in _holon_spec["ports"]:
+    _pobj = next((o for o in bpy.context.scene.objects if o.get("scene_port_id") == _port["id"]), None)
+    if _pobj is None:
+        _holon_port_checks.append({
+            "portId": _port["id"],
+            "kind": _port["kind"],
+            "status": "unmeasurable",
+            "tolerance": float(_port["tolerance"]),
+            "reason": "Missing object with scene_port_id=" + _port["id"],
+        })
+        continue
+    _wpos = _pobj.matrix_world.translation + _holon_origin
+    _pos_err = (_wpos - _HolonVector(_port["worldPosition"])).length
+    _fwd = _pobj.matrix_world.to_3x3() @ _HolonVector((0.0, 1.0, 0.0))
+    _tdir = _HolonVector(_port["worldDirection"])
+    if _fwd.length > 1e-6 and _tdir.length > 1e-6:
+        _dot = max(-1.0, min(1.0, _fwd.normalized().dot(_tdir.normalized())))
+        _ang_err = _holon_math.degrees(_holon_math.acos(_dot))
+    else:
+        _ang_err = 180.0
+    _ang_tol = 25.0
+    _port_ok = (_pos_err <= float(_port["tolerance"])) and (_ang_err <= _ang_tol)
+    _entry = {
+        "portId": _port["id"],
+        "kind": _port["kind"],
+        "status": "passed" if _port_ok else "failed",
+        "objectName": _pobj.name,
+        "tolerance": float(_port["tolerance"]),
+        "positionError": round(float(_pos_err), 4),
+        "angleErrorDegrees": round(float(_ang_err), 2),
+        "angleToleranceDegrees": _ang_tol,
+    }
+    if not _port_ok:
+        _entry["reason"] = f"Port {_port['id']} error pos={_pos_err:.3f}m (tol {_port['tolerance']}m), angle={_ang_err:.1f}deg (tol {_ang_tol}deg)"
+    _holon_port_checks.append(_entry)
+
+if _holon_spec["ports"]:
+    result["holonPortChecks"] = _holon_port_checks
+`;
 }
 
 // Keep the stage contract in the bridge transaction: a violation throws before

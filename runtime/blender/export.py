@@ -208,7 +208,8 @@ def effect_profile(scene, world_output, visible_disk=None):
                     raise ValueError("invalid shaft density")
                 if len(effects["shafts"]) == 8:
                     raise ValueError("the preview supports up to eight simultaneous shafts")
-                effects["shafts"].append({"name": node.label or node.name, "start": world_vector(end + direction * length),
+                effects["shafts"].append({"name": node.label or node.name, "object": obj.name,
+                                           "start": world_vector(end + direction * length),
                                            "end": world_vector(end), "radii": [r0, r1], "density": extinction,
                                            "albedo": list(socket_default(shader.inputs["Color"]))[:3],
                                            "emission": [float(c) * emission for c in socket_default(shader.inputs["Emission Color"])[:3]],
@@ -491,7 +492,79 @@ def prepare_structural_preview(scene):
         scene.camera.data.dof.use_dof = False
 
 
+def expand_collection_instances(scene):
+    instancers = [obj for obj in list(scene.objects)
+                  if obj.type == "EMPTY" and obj.instance_type == "COLLECTION"
+                  and obj.instance_collection is not None and not obj.hide_render and obj.visible_get()]
+    if not instancers:
+        return
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    proto_mesh_cache = {}
+
+    def inherited_node_id(obj):
+        cur = obj
+        seen = set()
+        while cur is not None and cur.as_pointer() not in seen:
+            seen.add(cur.as_pointer())
+            tag = cur.get("scene_node_id")
+            if isinstance(tag, str) and tag:
+                return tag
+            cur = cur.parent
+        return None
+
+    def collect_meshes(col, parent_xform, seen_cols=None):
+        seen_cols = set() if seen_cols is None else seen_cols
+        if col.as_pointer() in seen_cols:
+            return
+        seen_cols.add(col.as_pointer())
+        offset_mat = parent_xform @ Matrix.Translation(-Vector(col.instance_offset))
+        for proto in col.objects:
+            if proto.type == "MESH" and not proto.hide_render:
+                yield proto, offset_mat @ proto.matrix_world
+        for child_col in col.children:
+            yield from collect_meshes(child_col, offset_mat, seen_cols)
+
+    def shared_mesh_for(proto):
+        key = proto.as_pointer()
+        if key in proto_mesh_cache:
+            return proto_mesh_cache[key]
+        if proto.modifiers or any(slot.link != "DATA" for slot in proto.material_slots):
+            mesh = bpy.data.meshes.new_from_object(
+                proto.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph)
+            mesh.materials.clear()
+            for slot in proto.material_slots:
+                mesh.materials.append(slot.material)
+        else:
+            mesh = proto.data
+        proto_mesh_cache[key] = mesh
+        return mesh
+
+    instanced_protos = set()
+    for inst in instancers:
+        node_id = inherited_node_id(inst)
+        for proto, rel_mat in collect_meshes(inst.instance_collection, Matrix.Identity(4)):
+            instanced_protos.add(proto)
+            mesh = shared_mesh_for(proto)
+            inst_obj = bpy.data.objects.new(f"{inst.name}__{proto.name}", mesh)
+            scene.collection.objects.link(inst_obj)
+            inst_obj.matrix_world = inst.matrix_world @ rel_mat
+            if node_id:
+                inst_obj["scene_node_id"] = node_id
+        inst.instance_type = "NONE"
+        inst.instance_collection = None
+        inst.hide_render = True
+        inst.hide_set(True)
+
+    for proto in instanced_protos:
+        if proto.name in scene.objects and (proto.get("scene_prototype") or not inherited_node_id(proto)):
+            proto.hide_render = True
+            proto.hide_set(True)
+    bpy.context.view_layer.update()
+
+
 try:
+    expand_collection_instances(scene)
+    structural_volume_objects = [obj.name for obj in scene.objects if not obj.hide_render and volume_only(obj)]
     if structural_preview:
         environment_path = os.path.join(directory, "environment.exr")
         if os.path.exists(environment_path):
@@ -617,6 +690,7 @@ try:
             **({"renderMode": "raster"} if lightmaps or appearance.get("planarReflection") or appearance.get("reflectionProbe") else {}),
         },
         **({"effects": effects} if effects else {}),
+        **({"volumeObjects": structural_volume_objects} if structural_preview and structural_volume_objects else {}),
         "bakedObjects": baked_objects,
         "bake": {key: bake_metadata[key] for key in ("id", "sourceBlendSha256", "pipelineHash") if key in bake_metadata},
         "lightmaps": lightmaps,

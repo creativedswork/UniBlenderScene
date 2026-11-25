@@ -17,6 +17,7 @@ const runs = resolve(process.env.RUNS_ROOT ?? join(homedir(), ".canova/runs"));
 const logs = join(runs, ".service");
 const port = Number(process.env.PORT ?? 4312);
 const bridgePort = Number(process.env.BLENDER_MCP_PORT ?? 9877);
+const workerCount = Number(process.env.BLENDER_WORKER_COUNT ?? 2);
 const startupPort = 4311;
 const version: string = JSON.parse(readFileSync(join(source, "package.json"), "utf8")).version;
 const managedFile = join(logs, "managed.json");
@@ -25,7 +26,33 @@ const numericVersions = new Intl.Collator("en", { numeric: true });
 export const localOrigin = `http://127.0.0.1:${port}`;
 export const pluginVersion = version;
 
-type Managed = { pid: number; source: string; port: number; bridgePort: number; version: string };
+type Managed = { pid: number; source: string; port: number; bridgePort: number; bridgePorts?: number[]; version: string };
+
+async function pickWorkerPorts(primaryPort: number, count: number, reserved: Set<number>): Promise<number[]> {
+  const chosen = [primaryPort];
+  const taken = new Set([...reserved, primaryPort]);
+  let candidate = primaryPort + 1;
+  while (chosen.length < count) {
+    while (candidate <= 65535 && (taken.has(candidate) || listeners(candidate).length > 0)) {
+      candidate++;
+    }
+    if (candidate <= 65535) {
+      chosen.push(candidate);
+      taken.add(candidate);
+      candidate++;
+      continue;
+    }
+    const probe = createServer();
+    await new Promise<void>(done => probe.listen(0, "127.0.0.1", done));
+    const ephemeral = (probe.address() as { port: number }).port;
+    await new Promise<void>(done => probe.close(() => done()));
+    if (!taken.has(ephemeral) && listeners(ephemeral).length === 0) {
+      chosen.push(ephemeral);
+      taken.add(ephemeral);
+    }
+  }
+  return chosen;
+}
 
 function readManaged(): Managed | undefined {
   return existsSync(managedFile) ? JSON.parse(readFileSync(managedFile, "utf8")) as Managed : undefined;
@@ -119,6 +146,9 @@ function checkSettings() {
   if (new Set(ports).size !== ports.length || ports.some(value => !Number.isInteger(value) || value < 1 || value > 65535)) {
     throw new Error(`Choose distinct local ports for MCP and Blender. Port ${startupPort} is reserved for startup.`);
   }
+  if (!Number.isInteger(workerCount) || workerCount < 1 || workerCount > 8) {
+    throw new Error("BLENDER_WORKER_COUNT must be an integer from 1 to 8.");
+  }
   if (!Number.isSafeInteger(idleMs) || idleMs < 1000) throw new Error("UNIBLENDER_IDLE_MS must be at least 1000.");
 }
 
@@ -136,7 +166,7 @@ export async function ensureManagedService() {
       throw new Error(`This project last ran UniBlenderScene ${old.version}. Reload the matching or newer plugin.`);
     }
     if (active) {
-      if (old.port !== port || old.bridgePort !== bridgePort) {
+      if (old.port !== port || old.bridgePort !== bridgePort || (old.bridgePorts && old.bridgePorts.length !== workerCount)) {
         throw new Error("The running service uses different ports. Restore its settings or wait for it to stop.");
       }
       if (old.version === version && await health(version)) return;
@@ -149,9 +179,15 @@ export async function ensureManagedService() {
           if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
         }
       }
-      await waitFor(() => !owned(old), Date.now() + 65000, "The previous service is finishing work. Reconnect after it stops.");
+      const oldBridgePorts = old.bridgePorts ?? [old.bridgePort];
+      await waitFor(
+        () => !owned(old) && oldBridgePorts.every(p => listeners(p).length === 0),
+        Date.now() + 65000,
+        "The previous service is finishing work. Reconnect after it stops.",
+      );
     }
     if (listeners(bridgePort).length) throw new Error(`Port ${bridgePort} is already in use. Stop the dedicated bridge you own or choose another port.`);
+    const bridgePorts = await pickWorkerPorts(bridgePort, workerCount, new Set([port, startupPort]));
 
     const output = logOutput("mcp");
     const child = spawn(process.execPath, ["--import", "tsx", join(runtime, "scripts/managed-local.ts")], {
@@ -160,12 +196,13 @@ export async function ensureManagedService() {
         ...process.env, HOST: "127.0.0.1", PORT: String(port), PUBLIC_BASE_URL: localOrigin, MCP_API_KEY: "",
         RUNS_ROOT: runs, LOCAL_REFERENCE_ROOTS: process.env.LOCAL_REFERENCE_ROOTS ?? runs,
         BLENDER_MCP_HOST: "127.0.0.1", BLENDER_MCP_PORT: String(bridgePort),
+        BLENDER_WORKER_COUNT: String(workerCount), BLENDER_MCP_PORTS: bridgePorts.join(","),
       },
     });
     closeSync(output);
     await once(child, "spawn");
     child.unref();
-    const record = { pid: child.pid!, source: runtime, port, bridgePort, version };
+    const record: Managed = { pid: child.pid!, source: runtime, port, bridgePort, bridgePorts, version };
     const temporary = `${managedFile}.${child.pid}`;
     try {
       writeFileSync(temporary, JSON.stringify(record), { mode: 0o600 });
@@ -190,23 +227,46 @@ export async function ensureManagedService() {
 async function serve() {
   const { startServer } = await import("../src/service/server.js");
   const blender = process.env.BLENDER_BIN ?? (process.platform === "darwin" ? "/Applications/Blender.app/Contents/MacOS/Blender" : "blender");
-  const output = logOutput("blender");
-  const bridge = spawn(blender, ["--background", "--factory-startup", "--python", join(source, "runtime/blender/bridge.py"),
-    "--", "--port", String(bridgePort)], { cwd: source, stdio: ["ignore", output, output] });
-  closeSync(output);
+  const configuredPorts = (process.env.BLENDER_MCP_PORTS ?? "")
+    .split(",")
+    .map(item => Number(item.trim()))
+    .filter(item => Number.isInteger(item) && item >= 1 && item <= 65535);
+  const workerPorts = configuredPorts.length
+    ? configuredPorts
+    : Array.from({ length: Math.max(1, workerCount) }, (_, idx) => bridgePort + idx);
+  process.env.BLENDER_MCP_PORTS = workerPorts.join(",");
   const controller = new AbortController();
   process.on("SIGTERM", () => controller.abort());
   process.on("SIGINT", () => controller.abort());
+  const bridges: { child: ReturnType<typeof spawn>; spawned: Promise<unknown[]>; port: number; logName: string; pidFile: string }[] = [];
+  let startupReady = false;
   try {
-    await once(bridge, "spawn");
-    bridge.once("exit", () => controller.abort());
-    const pid = bridge.pid!;
-    writeFileSync(join(logs, "blender.pid"), String(pid));
+    for (const [index, wPort] of workerPorts.entries()) {
+      const logName = index === 0 ? "blender" : `blender-${index + 1}`;
+      const pidFile = index === 0 ? "blender.pid" : `blender-${index + 1}.pid`;
+      const output = logOutput(logName);
+      const child = spawn(blender, ["--background", "--factory-startup", "--python", join(source, "runtime/blender/bridge.py"),
+        "--", "--port", String(wPort)], { cwd: source, stdio: ["ignore", output, output] });
+      closeSync(output);
+      bridges.push({ child, spawned: once(child, "spawn"), port: wPort, logName, pidFile });
+    }
+    await Promise.all(bridges.map(item => item.spawned));
+    for (const item of bridges) {
+      item.child.once("exit", () => {
+        if (!startupReady || bridges.every(b => b.child.exitCode !== null || b.child.signalCode !== null)) {
+          controller.abort();
+        }
+      });
+      writeFileSync(join(logs, item.pidFile), String(item.child.pid!));
+    }
     writeFileSync(join(logs, "mcp.pid"), String(process.pid));
-    await waitFor(() => {
-      if (controller.signal.aborted) throw new Error("The dedicated Blender bridge exited during startup.");
-      return listeners(bridgePort).includes(pid);
-    }, Date.now() + 60000, `Blender did not start. Check ${join(logs, "blender.log")}.`);
+    for (const item of bridges) {
+      await waitFor(() => {
+        if (controller.signal.aborted) throw new Error("The dedicated Blender bridge exited during startup.");
+        return listeners(item.port).includes(item.child.pid!);
+      }, Date.now() + 60000, `Blender did not start on port ${item.port}. Check ${join(logs, `${item.logName}.log`)}.`);
+    }
+    startupReady = true;
     const { http, store, shutdown } = startServer();
     await once(http, "listening");
     let lastActivity = Date.now();
@@ -228,9 +288,11 @@ async function serve() {
     clearInterval(idle);
     await shutdown();
   } finally {
-    if (bridge.pid && bridge.exitCode === null && bridge.signalCode === null) {
-      bridge.kill("SIGTERM");
-      await once(bridge, "exit");
+    for (const item of bridges) {
+      if (item.child.pid && item.child.exitCode === null && item.child.signalCode === null) {
+        item.child.kill("SIGTERM");
+        await once(item.child, "exit");
+      }
     }
   }
 }

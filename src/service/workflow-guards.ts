@@ -2,7 +2,163 @@ import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
-export type AssetRequirement = { nodeId: string; kind: "object" | "structure" | "existing"; reason: string };
+export type AssetRequirement = { nodeId: string; kind: "object" | "structure" | "existing" | "holon"; reason: string };
+export type WorldBounds = {
+  min: [number, number, number];
+  max: [number, number, number];
+};
+export type HolonPort = {
+  id: string;
+  kind: "road" | "gate" | "bridge" | "waterway" | "sightline" | "contact";
+  worldPosition: [number, number, number];
+  worldDirection: [number, number, number];
+  tolerance: number;
+};
+export type HolonCroppedReference = {
+  sourceReference: "reference" | "reference-2" | "reference-3" | "reference-4" | "reference-5" | "reference-6";
+  cropBox: [number, number, number, number];
+  label: string;
+};
+export type HolonSpec = {
+  holonId: string;
+  nodeId: string;
+  summary: string;
+  worldBounds: WorldBounds;
+  localOrigin: [number, number, number];
+  groundMargin?: number;
+  ports?: HolonPort[];
+  croppedReferences?: HolonCroppedReference[];
+  childSceneId?: string;
+};
+export type HolonBoundsViolation = {
+  objectName: string;
+  axis: "x" | "y" | "z";
+  direction: "min" | "max";
+  excess: number;
+};
+export type HolonBoundsCheck = {
+  status: "passed" | "failed" | "empty";
+  worldBounds: WorldBounds;
+  measuredWorldBounds: WorldBounds | null;
+  tolerance: [number, number, number];
+  violations: HolonBoundsViolation[];
+};
+export type HolonPortCheck = {
+  portId: string;
+  kind: HolonPort["kind"];
+  status: "passed" | "failed" | "unmeasurable";
+  tolerance: number;
+  positionError?: number;
+  angleErrorDegrees?: number;
+  angleToleranceDegrees?: number;
+  objectName?: string;
+  reason?: string;
+};
+
+const HOLON_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const PORT_KINDS = new Set<HolonPort["kind"]>(["road", "gate", "bridge", "waterway", "sightline", "contact"]);
+
+function isFiniteVec3(value: unknown): value is [number, number, number] {
+  return Array.isArray(value) && value.length === 3 && value.every((n) => typeof n === "number" && Number.isFinite(n));
+}
+
+function isValidCropBox(box: unknown): box is [number, number, number, number] {
+  return Array.isArray(box) && box.length === 4 &&
+    box.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1) &&
+    box[0] < box[2] && box[1] < box[3];
+}
+
+export function validateHolonSpecs(
+  holons: HolonSpec[],
+  graph: { id: string; kind: "group" | "object" | "part" }[],
+  availableReferences: string[],
+): HolonSpec[] {
+  if (holons.length > 32) throw new Error("Plan supports at most 32 holon subscenes.");
+  const holonIds = new Set<string>();
+  const nodeIds = new Set<string>();
+  const graphById = new Map(graph.map((node) => [node.id, node]));
+  const refSet = new Set(availableReferences);
+
+  return holons.map((holon) => {
+    if (!HOLON_ID_PATTERN.test(holon.holonId) || holonIds.has(holon.holonId)) {
+      throw new Error(`Holon ID must be unique and match ${HOLON_ID_PATTERN}: ${holon.holonId}`);
+    }
+    holonIds.add(holon.holonId);
+    const targetNode = graphById.get(holon.nodeId);
+    if (!targetNode || targetNode.kind !== "group") {
+      throw new Error(`Holon ${holon.holonId} must bind to an existing group node in plan.graph (got ${holon.nodeId}).`);
+    }
+    if (nodeIds.has(holon.nodeId)) {
+      throw new Error(`Graph group node ${holon.nodeId} cannot be bound to multiple holons.`);
+    }
+    nodeIds.add(holon.nodeId);
+    if (!holon.summary?.trim()) {
+      throw new Error(`Holon ${holon.holonId} requires a nonempty summary.`);
+    }
+    if (!holon.worldBounds || !isFiniteVec3(holon.worldBounds.min) || !isFiniteVec3(holon.worldBounds.max) ||
+        holon.worldBounds.min.some((low, axis) => low >= holon.worldBounds.max[axis]!)) {
+      throw new Error(`Holon ${holon.holonId} requires valid 3D worldBounds with min < max on every axis.`);
+    }
+    if (!isFiniteVec3(holon.localOrigin)) {
+      throw new Error(`Holon ${holon.holonId} requires a finite 3D localOrigin.`);
+    }
+    const groundMargin = holon.groundMargin ?? 4.0;
+    if (!Number.isFinite(groundMargin) || groundMargin < 0 || groundMargin > 500) {
+      throw new Error(`Holon ${holon.holonId} groundMargin must be in [0, 500] meters.`);
+    }
+    const portIds = new Set<string>();
+    const ports = holon.ports?.map((port) => {
+      if (!HOLON_ID_PATTERN.test(port.id) || portIds.has(port.id)) {
+        throw new Error(`Holon ${holon.holonId} port IDs must be unique valid identifiers.`);
+      }
+      portIds.add(port.id);
+      if (!PORT_KINDS.has(port.kind)) {
+        throw new Error(`Holon ${holon.holonId} port ${port.id} has invalid kind ${String(port.kind)}.`);
+      }
+      if (!isFiniteVec3(port.worldPosition) || !isFiniteVec3(port.worldDirection) ||
+          Math.hypot(...port.worldDirection) <= 1e-6 || !Number.isFinite(port.tolerance) || port.tolerance <= 0) {
+        throw new Error(`Holon ${holon.holonId} port ${port.id} needs finite position, nonzero direction and positive tolerance.`);
+      }
+      return {
+        id: port.id,
+        kind: port.kind,
+        worldPosition: [...port.worldPosition] as [number, number, number],
+        worldDirection: [...port.worldDirection] as [number, number, number],
+        tolerance: port.tolerance,
+      };
+    });
+    if ((holon.croppedReferences?.length ?? 0) > 6) {
+      throw new Error(`Holon ${holon.holonId} supports at most 6 cropped references.`);
+    }
+    const croppedReferences = holon.croppedReferences?.map((crop) => {
+      if (!refSet.has(crop.sourceReference)) {
+        throw new Error(`Holon ${holon.holonId} cropped reference refers to unavailable asset ${crop.sourceReference}.`);
+      }
+      if (!isValidCropBox(crop.cropBox) || !crop.label?.trim()) {
+        throw new Error(`Holon ${holon.holonId} cropped references require valid normalized cropBox and nonempty label.`);
+      }
+      return {
+        sourceReference: crop.sourceReference,
+        cropBox: [...crop.cropBox] as [number, number, number, number],
+        label: crop.label.trim(),
+      };
+    });
+    return {
+      holonId: holon.holonId,
+      nodeId: holon.nodeId,
+      summary: holon.summary.trim(),
+      worldBounds: {
+        min: [...holon.worldBounds.min] as [number, number, number],
+        max: [...holon.worldBounds.max] as [number, number, number],
+      },
+      localOrigin: [...holon.localOrigin] as [number, number, number],
+      groundMargin,
+      ...(ports?.length ? { ports } : {}),
+      ...(croppedReferences?.length ? { croppedReferences } : {}),
+      ...(holon.childSceneId ? { childSceneId: holon.childSceneId } : {}),
+    };
+  });
+}
 export type AssetStrategy = { nodeId: string; providers: string[]; evidence: string;
   discovery?: { tools: string; skills: string };
   provider?: string; taskId?: string; artifactPath?: string; sha256?: string };

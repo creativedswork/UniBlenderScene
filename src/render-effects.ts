@@ -6,6 +6,7 @@ type Vec3 = [number, number, number];
 
 export type SunShaft = {
   name: string;
+  object?: string;
   start: Vec3;
   end: Vec3;
   radii: [number, number];

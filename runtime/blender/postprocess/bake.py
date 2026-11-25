@@ -5,6 +5,7 @@ import os
 from array import array
 
 import bpy
+from mathutils import Matrix, Vector
 
 source = __SOURCE_BLEND__
 directory = __OUTPUT_DIRECTORY__
@@ -352,9 +353,80 @@ def bake_procedural_materials(scene, lighting_enabled=True):
     return report
 
 
+def expand_collection_instances(scene):
+    instancers = [obj for obj in list(scene.objects)
+                  if obj.type == "EMPTY" and obj.instance_type == "COLLECTION"
+                  and obj.instance_collection is not None and not obj.hide_render and obj.visible_get()]
+    if not instancers:
+        return
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    proto_mesh_cache = {}
+
+    def inherited_node_id(obj):
+        cur = obj
+        seen = set()
+        while cur is not None and cur.as_pointer() not in seen:
+            seen.add(cur.as_pointer())
+            tag = cur.get("scene_node_id")
+            if isinstance(tag, str) and tag:
+                return tag
+            cur = cur.parent
+        return None
+
+    def collect_meshes(col, parent_xform, seen_cols=None):
+        seen_cols = set() if seen_cols is None else seen_cols
+        if col.as_pointer() in seen_cols:
+            return
+        seen_cols.add(col.as_pointer())
+        offset_mat = parent_xform @ Matrix.Translation(-Vector(col.instance_offset))
+        for proto in col.objects:
+            if proto.type == "MESH" and not proto.hide_render:
+                yield proto, offset_mat @ proto.matrix_world
+        for child_col in col.children:
+            yield from collect_meshes(child_col, offset_mat, seen_cols)
+
+    def shared_mesh_for(proto):
+        key = proto.as_pointer()
+        if key in proto_mesh_cache:
+            return proto_mesh_cache[key]
+        if proto.modifiers or any(slot.link != "DATA" for slot in proto.material_slots):
+            mesh = bpy.data.meshes.new_from_object(
+                proto.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph)
+            mesh.materials.clear()
+            for slot in proto.material_slots:
+                mesh.materials.append(slot.material)
+        else:
+            mesh = proto.data
+        proto_mesh_cache[key] = mesh
+        return mesh
+
+    instanced_protos = set()
+    for inst in instancers:
+        node_id = inherited_node_id(inst)
+        for proto, rel_mat in collect_meshes(inst.instance_collection, Matrix.Identity(4)):
+            instanced_protos.add(proto)
+            mesh = shared_mesh_for(proto)
+            inst_obj = bpy.data.objects.new(f"{inst.name}__{proto.name}", mesh)
+            scene.collection.objects.link(inst_obj)
+            inst_obj.matrix_world = inst.matrix_world @ rel_mat
+            if node_id:
+                inst_obj["scene_node_id"] = node_id
+        inst.instance_type = "NONE"
+        inst.instance_collection = None
+        inst.hide_render = True
+        inst.hide_set(True)
+
+    for proto in instanced_protos:
+        if proto.name in scene.objects and (proto.get("scene_prototype") or not inherited_node_id(proto)):
+            proto.hide_render = True
+            proto.hide_set(True)
+    bpy.context.view_layer.update()
+
+
 try:
     bpy.ops.wm.open_mainfile(filepath=source)
     scene = bpy.context.scene
+    expand_collection_instances(scene)
     for request in lighting_bakes:
         obj = scene.objects.get(request["objectName"])
         if obj is None or obj.type != "MESH" or obj.hide_render:

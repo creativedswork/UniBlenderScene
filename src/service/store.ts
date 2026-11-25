@@ -2,12 +2,14 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, delimiter, isAbsolute, relative, resolve, sep } from "node:path";
 import { open, readFile, realpath } from "node:fs/promises";
-import { BlenderClient, factorGuardCode, inspectObjectCode, referenceCamerasCode, referenceRendersCode, renderCode, sceneSummaryCode, structuralShadingCode } from "./blender.js";
+import { BlenderClient, factorGuardCode, holonInspectionCode, inspectObjectCode, inspectSummaryCode, referenceCamerasCode, referenceRendersCode, renderCode, sceneSummaryCode, structuralShadingCode, substrateGuardCode, type SceneSummaryOptions } from "./blender.js";
+import { BlenderWorkerPool, type BlenderExecutor } from "./blender-pool.js";
+import { PNG } from "pngjs";
 import { appearancePreviewCode, comparisonFrameCode, tweakCode, type AppearanceCandidate } from "./appearance.js";
 import { writeGraphExport } from "./graph-export.js";
 import { checkRelations, relationsForScope, validateRelations, verifyRelationReviews, type SceneRelation, type RelationCheck, type RelationReview, type SpatialScore } from "./relations.js";
 import { builtinSpatialSource, spatialEvaluationCode, spatialOptimizeCode, type SpatialLibrary, type SpatialRequest, type LayoutSearch } from "./spatial.js";
-import { verifyAssetStrategy, verifyGraphReview, type AssetRequirement, type AssetStrategy, type GraphReview } from "./workflow-guards.js";
+import { validateHolonSpecs, verifyAssetStrategy, verifyGraphReview, type AssetRequirement, type AssetStrategy, type GraphReview, type HolonBoundsCheck, type HolonPortCheck, type HolonSpec, type WorldBounds } from "./workflow-guards.js";
 import { ExperienceLibrary, fileHash, type RetrospectiveInput, type Replay, type FixtureResult } from "./experience.js";
 import { renderThreeRT, threeRTCapability } from "./threert.js";
 import { ThreeRTLive } from "./threert-live.js";
@@ -25,6 +27,7 @@ export type Plan = {
   graph?: SceneNode[];
   relations?: SceneRelation[];
   assets?: AssetRequirement[];
+  holons?: HolonSpec[];
   workflow?: { stages: { name: StageName; criterionIds: string[]; budget: number }[]; compositionApproval?: boolean };
 };
 export type StageName = "geometry" | "composition" | "materials" | "lighting" | "final";
@@ -56,10 +59,43 @@ export type Revision = {
   bestIteration?: number; remainingGaps?: string[];
 };
 export type SceneNode = { id: string; label: string; kind: "group" | "object" | "part"; parentId: string | null;
-  blenderObjectNames: string[]; description: string; status?: "planned" | "built" | "hidden" | "unsupported";
+  blenderObjectNames: string[]; description: string;
+  status?: "planned" | "built" | "hidden" | "unsupported" | "effect_only";
+  sceneRole?: "subject" | "terrain" | "background_envelope" | "scatter_layer" | "volume_effect";
   relations?: { targetId: string; description: string }[] };
+export type AssembledHolonRecord = {
+  holonId: string;
+  nodeId: string;
+  childSceneId: string;
+  childIteration: number;
+  sourceBlendSha256: string;
+  collectionName: string;
+  importedObjectNames: string[];
+  assembledAt: string;
+};
+export type AssembleItem = {
+  holonId: string;
+  transformOffset?: {
+    translation?: [number, number, number];
+    rotationZDegrees?: number;
+    uniformScale?: number;
+  };
+};
+export type IterationDigest = {
+  iteration: number;
+  phase: StageName | "scene";
+  visualScore: number;
+  passedCriteriaIds: string[];
+  failedCriteriaIds: string[];
+  failedRelations: { relationId: string; error?: number; tolerance?: number }[];
+  failedReferenceChecks: { id: string; maxError?: number; tolerance: number }[];
+  regressions: string[];
+  repairs: string[];
+};
 export type Review = {
   relationReviews?: RelationReview[];
+  holonBoundsCheck?: HolonBoundsCheck;
+  holonPortChecks?: HolonPortCheck[];
   spatialReport?: string;
   inspectionId?: string; phase?: StageName; revisionId?: string;
   referenceEvidence?: { reference: string; observation: string; matches?: boolean }[];
@@ -124,6 +160,17 @@ export type Scene = {
   threeRTRender?: { status: "queued" | "running" | "done" | "failed"; iteration: number; exportVersion: string;
     directory: string; error?: string; warnings?: string[] };
   skillValidation?: { candidateId: string; validationId: string; passed: boolean };
+  parentSceneId?: string;
+  holonId?: string;
+  autonomousComposition?: boolean;
+  substratePatch?: {
+    parentIteration: number;
+    parentBlendSha256: string;
+    patchObjectName: string;
+    worldBounds: WorldBounds;
+    localOrigin: [number, number, number];
+  };
+  assembledHolons?: AssembledHolonRecord[];
 };
 export const REFERENCE_ASSETS = ["reference", "reference-2", "reference-3", "reference-4", "reference-5", "reference-6"] as const;
 export type Reference = { download_url?: string; file_id?: string; local_path?: string; mime_type?: string; file_name?: string; label?: string; attachmentNumber?: number };
@@ -152,6 +199,15 @@ function validImageBox(box: ImageBox): boolean {
 function reviewIssues(review: Review, visualThreshold?: number): ReviewIssue[] {
   return [
     ...review.criteria.filter(item => !item.passed).map(item => ({ id: item.id, evidence: item.evidence })),
+    ...(review.holonBoundsCheck?.status === "failed" ? [{
+      id: "holon_bounds",
+      evidence: review.holonBoundsCheck.violations.map(v => `${v.objectName} exceeds ${v.axis}-${v.direction} by ${v.excess}m`).join("; ") ||
+        "Child holon geometry exceeds assigned worldBounds.",
+    }] : []),
+    ...(review.holonPortChecks ?? []).filter(item => item.status !== "passed").map(item => ({
+      id: `holon_port:${item.portId}`,
+      evidence: item.reason ?? `Port ${item.portId} (${item.kind}) failed alignment.`,
+    })),
     ...(review.referenceEvidence ?? []).filter(item => item.matches === false)
       .map(item => ({ id: `reference_view:${item.reference}`, evidence: item.observation })),
     ...((review.alignmentMaxError ?? 0) > MAX_ANCHOR_ERROR ? [{ id: "reference_alignment",
@@ -220,13 +276,12 @@ function imageMime(data: Buffer): string {
 export class SceneStore {
   readonly scenes = new Map<string, Scene>();
   readonly live = new ThreeRTLive();
-  // ponytail: one Blender process means one execution queue; use separate workers for throughput.
-  private queue: Promise<void> = Promise.resolve();
+  private sceneQueues = new Map<string, Promise<void>>();
   private recoveryRequired = false;
   readonly root: string;
   readonly library: ExperienceLibrary;
 
-  constructor(root: string, readonly blender = new BlenderClient()) {
+  constructor(root: string, readonly blender: BlenderExecutor = new BlenderWorkerPool()) {
     this.root = resolve(root);
     mkdirSync(this.root, { recursive: true });
     this.library = new ExperienceLibrary(this.root);
@@ -242,7 +297,7 @@ export class SceneStore {
           scene.threeRTRender.error = scene.error;
         }
         const before = this.path(scene, "checkpoint.blend");
-        if (scene.job.kind === "edit" && existsSync(before)) {
+        if (["edit", "assemble"].includes(scene.job.kind) && existsSync(before)) {
           copyFileSync(before, this.path(scene, "current.blend"));
           if (scene.pendingIteration === scene.iteration) scene.iteration--;
           if (scene.pendingAttempt) scene.currentContentIteration = scene.pendingAttempt.previousContentIteration;
@@ -314,13 +369,29 @@ export class SceneStore {
       throw new Error("Scene operation is still running. Poll scene_get with images='none' before continuing.");
     }
   }
+  private runOnSceneQueue<T>(sceneId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.sceneQueues.get(sceneId) ?? Promise.resolve();
+    const operation = previous.then(fn, fn);
+    const tracked = operation.then(() => undefined, () => undefined).finally(() => {
+      if (this.sceneQueues.get(sceneId) === tracked) {
+        this.sceneQueues.delete(sceneId);
+      }
+    });
+    this.sceneQueues.set(sceneId, tracked);
+    return operation;
+  }
+  private markRecoveryFailure(): void {
+    if (!(this.blender instanceof BlenderWorkerPool) || this.blender.healthyWorkerCount === 0) {
+      this.recoveryRequired = true;
+    }
+  }
   private enqueue(scene: Scene, kind: string, work: () => Promise<void>): void {
     this.idle(scene);
     const job: Job = { id: randomUUID(), kind, status: "queued" };
     scene.job = job;
     delete scene.error;
     this.save(scene);
-    this.queue = this.queue.then(async () => {
+    void this.runOnSceneQueue(scene.id, async () => {
       job.status = "running";
       this.save(scene);
       try {
@@ -334,7 +405,16 @@ export class SceneStore {
       this.save(scene);
     });
   }
-  async settled(): Promise<void> { await this.queue; }
+  async settled(sceneId?: string): Promise<void> {
+    if (sceneId) {
+      await (this.sceneQueues.get(sceneId) ?? Promise.resolve());
+      return;
+    }
+    while (this.sceneQueues.size > 0) {
+      const pending = [...this.sceneQueues.values()];
+      await Promise.allSettled(pending);
+    }
+  }
 
   private activeRevision(scene: Scene): Revision | undefined {
     return scene.revisions?.find((revision) => revision.id === scene.activeRevisionId && revision.status === "active");
@@ -489,11 +569,44 @@ export class SceneStore {
   inspectObject(id: string, name: string): Promise<Record<string, unknown>> {
     const scene = this.get(id);
     this.idle(scene);
-    const operation = this.queue.then(() => this.blender.execute(
+    return this.runOnSceneQueue(scene.id, () => this.blender.execute(
       inspectObjectCode(this.path(scene, "current.blend"), name),
+      scene.id,
     ));
-    this.queue = operation.then(() => undefined, () => undefined);
-    return operation;
+  }
+
+  inspectSummary(id: string, options: { scopeNodeId?: string; objectOffset?: number }): Promise<Record<string, unknown>> {
+    const scene = this.get(id);
+    this.idle(scene);
+    if (!existsSync(this.path(scene, "current.blend"))) {
+      throw new Error("Scene blend file is unavailable.");
+    }
+    if (options.scopeNodeId && !scene.plan?.graph?.some((node) => node.id === options.scopeNodeId)) {
+      throw new Error(`Unknown Scene Graph scopeNodeId: ${options.scopeNodeId}`);
+    }
+    const summaryOptions: SceneSummaryOptions = {
+      ...this.summaryOptionsForScene(scene),
+      ...(options.scopeNodeId ? { scopeNodeId: options.scopeNodeId } : {}),
+      ...(options.objectOffset !== undefined ? { objectOffset: options.objectOffset } : {}),
+    };
+    return this.runOnSceneQueue(scene.id, () => this.blender.execute(
+      inspectSummaryCode(this.path(scene, "current.blend"), summaryOptions),
+      scene.id,
+    ));
+  }
+
+  private summaryOptionsForScene(scene: Scene): SceneSummaryOptions {
+    return {
+      graphNodes: (scene.plan?.graph ?? []).map((node) => ({
+        id: node.id,
+        parentId: node.parentId,
+        blenderObjectNames: node.blenderObjectNames,
+      })),
+      holons: (scene.plan?.holons ?? []).map((holon) => ({
+        holonId: holon.holonId,
+        nodeId: holon.nodeId,
+      })),
+    };
   }
 
   referenceImages(scene: Scene): StoredReference[] {
@@ -581,21 +694,50 @@ export class SceneStore {
     return [...references].sort((a, b) => a.attachmentNumber! - b.attachmentNumber!);
   }
 
-  create(prompt: string, reference?: Reference, references?: Reference[]): Scene {
+  create(prompt: string, reference?: Reference, references?: Reference[], options: { parentSceneId?: string; holonId?: string } = {}): Scene {
     if (reference && references) throw new Error("Pass reference or references, not both.");
     const images = references ?? (reference ? [reference] : []);
     if (reference || references) this.validateReferences(images);
     if (requestsImageReference(prompt) && !images.length) {
       throw new Error("This request refers to an image. Attach it in scene_create reference or references before creating the scene.");
     }
+    if (Boolean(options.parentSceneId) !== Boolean(options.holonId)) {
+      throw new Error("Supply both parentSceneId and holonId when creating a child holon scene.");
+    }
+    let parentScene: Scene | undefined;
+    let boundHolon: HolonSpec | undefined;
+    if (options.parentSceneId && options.holonId) {
+      parentScene = this.get(options.parentSceneId);
+      this.idle(parentScene);
+      if (!parentScene.plan?.holons?.length || !parentScene.graphReview?.checks.every((check) => check.passed)) {
+        throw new Error("Parent scene must have a reviewed plan with holons before creating a child holon scene.");
+      }
+      boundHolon = parentScene.plan.holons.find((item) => item.holonId === options.holonId);
+      if (!boundHolon) throw new Error(`Unknown holonId in parent plan: ${options.holonId}`);
+      if (boundHolon.childSceneId) {
+        const existing = this.scenes.get(boundHolon.childSceneId);
+        if (existing && !["completed", "best_effort"].includes(existing.stage)) {
+          throw new Error(`Holon ${options.holonId} already has an active child scene: ${existing.id}`);
+        }
+      }
+    }
     const scene: Scene = {
       id: `scene_${randomUUID()}`, prompt, token: randomBytes(32).toString("hex"),
       createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-      stage: "planning", iteration: 0, startIteration: 0, noImprovement: 0, extended: false, reviews: [], orderedReferenceCameras: true,
+      stage: "planning", iteration: 0, startIteration: 0, noImprovement: 0, extended: false, reviews: [],
+      ...(parentScene && boundHolon ? {
+        parentSceneId: parentScene.id,
+        holonId: boundHolon.holonId,
+        autonomousComposition: true,
+      } : { orderedReferenceCameras: true }),
     };
     mkdirSync(this.path(scene, "renders"), { recursive: true });
     mkdirSync(this.path(scene, "artifacts"), { recursive: true });
     this.scenes.set(scene.id, scene);
+    if (parentScene && boundHolon) {
+      boundHolon.childSceneId = scene.id;
+      this.save(parentScene);
+    }
     this.enqueue(scene, "create", async () => {
       if (images.length) await this.downloadReferences(scene, images);
       scene.summary = await this.blender.execute(`
@@ -606,9 +748,149 @@ bpy.context.scene.render.resolution_percentage = 100
 bpy.context.scene.render.engine = "CYCLES"
 bpy.context.scene.cycles.samples = 32
 bpy.ops.wm.save_as_mainfile(filepath=${py(this.path(scene, "current.blend"))})
-${sceneSummaryCode()}`);
+${sceneSummaryCode()}`, scene.id);
     });
     return scene;
+  }
+
+  extractSubstrate(parentSceneId: string, holonId: string): Scene {
+    const parent = this.get(parentSceneId);
+    this.idle(parent);
+    if (!parent.plan?.holons?.length || !parent.graphReview?.checks.every((check) => check.passed)) {
+      throw new Error("Parent scene must have a reviewed plan with holons before extracting a substrate.");
+    }
+    const parentCurrent = this.path(parent, "current.blend");
+    if (parent.iteration < 1 || !existsSync(parentCurrent)) {
+      throw new Error("Build the shared substrate in the parent scene before extracting child holon patches.");
+    }
+    const holon = parent.plan.holons.find((item) => item.holonId === holonId);
+    if (!holon) throw new Error(`Unknown holonId: ${holonId}`);
+    if (holon.childSceneId) {
+      const existing = this.scenes.get(holon.childSceneId);
+      if (existing && !["completed", "best_effort"].includes(existing.stage)) {
+        throw new Error(`Holon ${holonId} already has an active child scene: ${existing.id}`);
+      }
+    }
+    const parentBlendSha256 = fileHash(parentCurrent);
+    const child: Scene = {
+      id: `scene_${randomUUID()}`,
+      prompt: `[Holon ${holon.holonId} -> ${holon.nodeId}] ${parent.prompt}`,
+      token: randomBytes(32).toString("hex"),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      stage: "planning",
+      iteration: 0,
+      startIteration: 0,
+      noImprovement: 0,
+      extended: false,
+      reviews: [],
+      parentSceneId: parent.id,
+      holonId: holon.holonId,
+      autonomousComposition: true,
+      substratePatch: {
+        parentIteration: parent.iteration,
+        parentBlendSha256,
+        patchObjectName: "Substrate_Reference_Patch",
+        worldBounds: structuredClone(holon.worldBounds),
+        localOrigin: [...holon.localOrigin],
+      },
+    };
+    mkdirSync(this.path(child, "renders"), { recursive: true });
+    mkdirSync(this.path(child, "artifacts"), { recursive: true });
+    const tempSourceBlend = this.path(child, "substrate-source.blend");
+    copyFileSync(parentCurrent, tempSourceBlend);
+    const parentRefs = this.referenceImages(parent);
+    const cropSpecs = holon.croppedReferences ?? [];
+    const tempRefSources: { crop: NonNullable<HolonSpec["croppedReferences"]>[number]; parentRef: StoredReference; tempPath: string; assetName: typeof REFERENCE_ASSETS[number] }[] = [];
+    for (const [index, crop] of cropSpecs.entries()) {
+      const parentRef = parentRefs.find((ref) => ref.assetName === crop.sourceReference);
+      if (!parentRef) throw new Error(`Unknown sourceReference ${crop.sourceReference} in holon ${holonId}.`);
+      const tempPath = this.path(child, `crop-src-${index}`);
+      copyFileSync(this.path(parent, parentRef.assetName), tempPath);
+      tempRefSources.push({ crop, parentRef, tempPath, assetName: REFERENCE_ASSETS[index]! });
+    }
+    this.scenes.set(child.id, child);
+    holon.childSceneId = child.id;
+    this.save(parent);
+    const holonSnapshot = structuredClone(holon);
+    const allHolonNodeIds = (parent.plan.holons ?? []).map((item) => item.nodeId);
+    this.enqueue(child, "extract_substrate", async () => {
+      try {
+        const storedReferences: StoredReference[] = [];
+        const blenderCrops: { assetName: string; sourcePath: string; destPath: string; cropBox: ImageBox; label: string }[] = [];
+        for (const item of tempRefSources) {
+          const outPath = this.path(child, item.assetName);
+          if (item.parentRef.mime === "image/png") {
+            const srcPng = PNG.sync.read(readFileSync(item.tempPath));
+            const [bx0, by0, bx1, by1] = item.crop.cropBox;
+            const x0 = Math.max(0, Math.min(srcPng.width - 1, Math.floor(bx0 * srcPng.width)));
+            const x1 = Math.max(x0 + 1, Math.min(srcPng.width, Math.ceil(bx1 * srcPng.width)));
+            const y0 = Math.max(0, Math.min(srcPng.height - 1, Math.floor(by0 * srcPng.height)));
+            const y1 = Math.max(y0 + 1, Math.min(srcPng.height, Math.ceil(by1 * srcPng.height)));
+            const cropW = x1 - x0;
+            const cropH = y1 - y0;
+            const dstPng = new PNG({ width: cropW, height: cropH });
+            PNG.bitblt(srcPng, dstPng, x0, y0, cropW, cropH, 0, 0);
+            writeFileSync(outPath, PNG.sync.write(dstPng));
+            storedReferences.push({
+              assetName: item.assetName,
+              fileId: `crop:${parent.id}:${item.crop.sourceReference}:${item.crop.cropBox.join(",")}`,
+              name: `${item.crop.sourceReference}-crop.png`,
+              mime: "image/png",
+              label: `${item.crop.label} [crop=${item.crop.cropBox.join(",")}, ${cropW}x${cropH}px]`,
+            });
+          } else {
+            blenderCrops.push({
+              assetName: item.assetName,
+              sourcePath: item.tempPath,
+              destPath: outPath,
+              cropBox: item.crop.cropBox,
+              label: item.crop.label,
+            });
+          }
+        }
+        const template = readFileSync(new URL("../../runtime/blender/substrate.py", import.meta.url), "utf8");
+        const substrateRequest = {
+          worldBounds: holonSnapshot.worldBounds,
+          localOrigin: holonSnapshot.localOrigin,
+          groundMargin: holonSnapshot.groundMargin ?? 4.0,
+          holonNodeIds: allHolonNodeIds,
+          crops: blenderCrops,
+        };
+        const code = template
+          .replaceAll("__PARENT_BLEND__", py(tempSourceBlend))
+          .replaceAll("__CHILD_BLEND__", py(this.path(child, "current.blend")))
+          .replaceAll("__SUBSTRATE_REQUEST__", py(JSON.stringify(substrateRequest)))
+          .replace("__SCENE_SUMMARY_SOURCE__", () => sceneSummaryCode());
+        const summary = await this.blender.execute(code, child.id);
+        const cropReports = (summary.cropReports as { assetName: string; width: number; height: number; cropBox: number[]; label: string }[] | undefined) ?? [];
+        delete summary.cropReports;
+        for (const crop of blenderCrops) {
+          const report = cropReports.find((entry) => entry.assetName === crop.assetName);
+          const dims = report ? `${report.width}x${report.height}px` : "native-crop";
+          storedReferences.push({
+            assetName: crop.assetName as typeof REFERENCE_ASSETS[number],
+            fileId: `crop:${parent.id}:${crop.assetName}:${crop.cropBox.join(",")}`,
+            name: `${crop.assetName}-crop.png`,
+            mime: "image/png",
+            label: `${crop.label} [crop=${crop.cropBox.join(",")}, ${dims}]`,
+          });
+        }
+        if (storedReferences.length) {
+          storedReferences.sort((a, b) => REFERENCE_ASSETS.indexOf(a.assetName) - REFERENCE_ASSETS.indexOf(b.assetName));
+          child.references = storedReferences;
+          const { assetName: _, ...primary } = storedReferences[0]!;
+          child.reference = primary;
+        }
+        child.summary = summary;
+      } finally {
+        if (existsSync(tempSourceBlend)) unlinkSync(tempSourceBlend);
+        for (const item of tempRefSources) {
+          if (existsSync(item.tempPath)) unlinkSync(item.tempPath);
+        }
+      }
+    });
+    return child;
   }
 
   private async downloadReferences(scene: Scene, references: Reference[]): Promise<void> {
@@ -719,15 +1001,38 @@ ${sceneSummaryCode()}`);
         relation.type !== "semantic" ? this.library.activeSpatial(`spatial-${relation.type}`) : undefined;
       if (candidate) bindings.push({ relationId: relation.id, id: candidate.id, hash: candidate.hash });
     }
+    if (plan.holons?.length) {
+      validateHolonSpecs(plan.holons, plan.graph, references);
+    }
+    const holonNodeIds = new Set((plan.holons ?? []).map((item) => item.nodeId));
+    const graphById = new Map(plan.graph.map((node) => [node.id, node]));
+    const delegatedHolonGroupIds = new Set(plan.assets.filter((a) => a.kind === "holon" && holonNodeIds.has(a.nodeId)).map((a) => a.nodeId));
+    const hasHolonAncestor = (node: SceneNode, groupSet: Set<string>): boolean => {
+      let cur = node.parentId ? graphById.get(node.parentId) : undefined;
+      while (cur) {
+        if (groupSet.has(cur.id)) return true;
+        cur = cur.parentId ? graphById.get(cur.parentId) : undefined;
+      }
+      return false;
+    };
     const subjects = plan.graph.filter((n) => n.kind !== "group");
-    if (plan.assets.length !== subjects.length || new Set(plan.assets.map((a) => a.nodeId)).size !== subjects.length ||
-        subjects.some((n) => !plan.assets!.some((a) => a.nodeId === n.id && a.reason.trim() &&
-          ["object", "structure", "existing"].includes(a.kind)))) {
-      throw new Error("Classify every non-group graph node as object, structure or existing with a reason.");
+    const uniqueAssetNodeIds = new Set(plan.assets.map((a) => a.nodeId));
+    const validAssets = uniqueAssetNodeIds.size === plan.assets.length &&
+      plan.assets.every((a) => {
+        const node = graphById.get(a.nodeId);
+        if (!node || !a.reason.trim()) return false;
+        if (node.kind === "group") return a.kind === "holon" && holonNodeIds.has(node.id);
+        if (a.kind === "holon") return hasHolonAncestor(node, holonNodeIds);
+        return ["object", "structure", "existing"].includes(a.kind);
+      }) &&
+      subjects.every((n) => uniqueAssetNodeIds.has(n.id) || hasHolonAncestor(n, delegatedHolonGroupIds));
+    if (!validAssets) {
+      throw new Error("Classify every non-group graph node as object, structure or existing with a reason (or holon for delegated holon groups).");
     }
     if (plan.assets.some((a) => a.kind === "existing") && !Number(scene.summary?.objectCount)) {
       throw new Error("An empty scene cannot declare existing assets.");
     }
+    if (!scene.parentSceneId) delete scene.autonomousComposition;
     const stages = plan.workflow?.stages.map((s) => s.name) ?? [];
     if ((this.referenceImages(scene).length || stages.includes("geometry") || stages.includes("materials") || stages.includes("lighting")) && !stages.includes("composition")) {
       throw new Error("Reconstruction workflows must include composition and user approval before downstream stages.");
@@ -905,7 +1210,7 @@ ${sceneSummaryCode()}`);
     this.enqueue(scene, "appearance_search", async () => {
       mkdirSync(directory, { recursive: true });
       try {
-        await this.blender.execute(`${loadSource}\n${appearancePreviewCode(resolve(directory, "baseline.png"))}`);
+        await this.blender.execute(`${loadSource}\n${appearancePreviewCode(resolve(directory, "baseline.png"))}`, scene.id);
         for (const [index, candidate] of candidates.entries()) {
           const entry: AppearanceSearch["candidates"][number] = {
             id: `candidate-${index + 1}`, label: candidate.label, mode: candidate.mode,
@@ -924,7 +1229,7 @@ if _appearance_frame() != _source_frame:
     raise RuntimeError('Appearance search must preserve the active camera, frame, crop and render settings')
 bpy.ops.wm.save_as_mainfile(filepath=${py(resolve(directory, entry.id + ".blend"))}, copy=True)
 ${appearancePreviewCode(resolve(directory, entry.id + ".png"))}
-`);
+`, scene.id);
             writeFileSync(resolve(directory, entry.id + ".py"), code);
           } catch (error) {
             entry.error = error instanceof Error ? error.message : String(error);
@@ -932,9 +1237,9 @@ ${appearancePreviewCode(resolve(directory, entry.id + ".png"))}
         }
       } finally {
         try {
-          await this.blender.execute(loadSource);
+          await this.blender.execute(loadSource, scene.id);
         } catch {
-          this.recoveryRequired = true;
+          this.markRecoveryFailure();
           throw new Error("Blender recovery failed. Restart the dedicated bridge and service before continuing.");
         }
       }
@@ -958,11 +1263,18 @@ ${appearancePreviewCode(resolve(directory, entry.id + ".png"))}
     return this.edit(id, code);
   }
 
+  private parentHolonSpec(scene: Scene): HolonSpec | undefined {
+    if (!scene.parentSceneId || !scene.holonId) return undefined;
+    const parent = this.scenes.get(scene.parentSceneId);
+    return parent?.plan?.holons?.find((item) => item.holonId === scene.holonId);
+  }
+
   edit(id: string, code: string): Scene {
     const scene = this.get(id);
     const activeStage = this.checkEdit(scene);
     const revision = this.activeRevision(scene);
     const scoring = scene.plan?.relations?.length ? this.spatialRequest(scene) : undefined;
+    const holonSpec = this.parentHolonSpec(scene);
     delete scene.previewedIteration;
     delete scene.reviewEvidence;
     this.enqueue(scene, "edit", async () => {
@@ -980,12 +1292,17 @@ ${appearancePreviewCode(resolve(directory, entry.id + ".png"))}
         nodeIds: revision.request.scopeNodeIds,
         graphObjects: (scene.plan?.graph ?? []).map((node) => ({ nodeId: node.id, names: node.blenderObjectNames })),
       } : undefined);
+      const [beforeSubstrateGuard, afterSubstrateGuard] = scene.substratePatch
+        ? substrateGuardCode(scene.substratePatch.patchObjectName)
+        : ["", ""];
       try {
         scene.summary = await this.blender.execute(`
 bpy.ops.wm.open_mainfile(filepath=${py(current)})
 ${beforeGuard}
+${beforeSubstrateGuard}
 ${code}
 ${referenceCamerasCode(this.referenceCameras(scene).map(view => view.cameraName))}
+${afterSubstrateGuard}
 ${afterGuard}
 _provider_assets = ${py((scene.assetStrategies ?? []).filter((a) => a.provider).map((a) => ({ node: a.nodeId, task: a.taskId, hash: a.sha256 })))}
 for _asset in _provider_assets:
@@ -1001,9 +1318,10 @@ for _asset in _provider_assets:
 bpy.ops.wm.save_as_mainfile(filepath=${py(current)})
 ${renderCode(this.path(scene, render), this.workflowState(scene).presentation.mode === "structural")}
 ${this.referenceRenderCode(scene, render)}
-${sceneSummaryCode()}
+${sceneSummaryCode(this.summaryOptionsForScene(scene))}
+${holonSpec ? holonInspectionCode(holonSpec, scene.substratePatch?.patchObjectName ?? "Substrate_Reference_Patch") : ""}
 ${scoring ? spatialEvaluationCode(scoring) : ""}
-${this.referenceMeasurementCode(scene, render)}`);
+${this.referenceMeasurementCode(scene, render)}`, scene.id);
         scene.render = render;
         scene.renderMode = this.workflowState(scene).presentation.mode;
         scene.summary.relationChecks = checkRelations(scene.plan?.relations ?? [], scene.summary.relationBounds,
@@ -1012,6 +1330,9 @@ ${this.referenceMeasurementCode(scene, render)}`);
         scene.inspection = { id: randomUUID(), iteration: scene.iteration, stage: activeStage ?? "scene", summary: scene.summary };
         this.recordSpatialInspection(scene);
         scene.currentContentIteration = scene.iteration;
+        if (scene.parentSceneId && scene.autonomousComposition === true && activeStage === "composition") {
+          await this.generateReviewViews(scene, this.workflowState(scene).presentation);
+        }
         mkdirSync(this.path(scene, "scripts"), { recursive: true });
         writeFileSync(this.path(scene, `scripts/iteration-${scene.iteration}.py`), code);
         if (revision) revision.spent++;
@@ -1027,10 +1348,10 @@ ${this.referenceMeasurementCode(scene, render)}`);
         try {
           await this.blender.execute(`import shutil
 shutil.copyfile(${py(before)}, ${py(current)})
-bpy.ops.wm.open_mainfile(filepath=${py(current)})`);
+bpy.ops.wm.open_mainfile(filepath=${py(current)})`, scene.id);
         } catch {
           copyFileSync(before, current);
-          this.recoveryRequired = true;
+          this.markRecoveryFailure();
           throw new Error("Blender recovery failed. Stop and restart the dedicated Blender bridge and service before continuing.");
         }
         scene.iteration--;
@@ -1039,6 +1360,244 @@ bpy.ops.wm.open_mainfile(filepath=${py(current)})`);
         delete scene.pendingAttempt;
         scene.stage = "edit";
         throw error;
+      }
+    });
+    return scene;
+  }
+
+  assemble(id: string, items: AssembleItem[]): Scene {
+    const scene = this.get(id);
+    const activeStage = this.checkEdit(scene);
+    if (scene.plan?.workflow && !["geometry", "composition"].includes(activeStage ?? "")) {
+      throw new Error("Assemble child holons during geometry or composition edit stages.");
+    }
+    if (!items.length || new Set(items.map((item) => item.holonId)).size !== items.length) {
+      throw new Error("Supply one or more distinct holonIds to assemble.");
+    }
+    const revision = this.activeRevision(scene);
+    const prepared: {
+      item: AssembleItem;
+      holon: HolonSpec;
+      childId: string;
+      childIteration: number;
+      sourceBlendSha256: string;
+      tempBlendPath: string;
+      childGraph: SceneNode[];
+    }[] = [];
+    for (const item of items) {
+      const holon = scene.plan?.holons?.find((entry) => entry.holonId === item.holonId);
+      if (!holon || !holon.childSceneId) {
+        throw new Error(`Holon ${item.holonId} has no bound child scene.`);
+      }
+      if (revision && !revision.request.scopeNodeIds.some((nid) => nid === holon.nodeId || nid.startsWith(`${holon.holonId}::`))) {
+        throw new Error(`Holon ${holon.holonId} is outside the authorized revision scope.`);
+      }
+      const offset = item.transformOffset;
+      if (offset) {
+        if (offset.translation !== undefined && (offset.translation.length !== 3 || offset.translation.some((n) => !Number.isFinite(n) || Math.abs(n) > 10000))) {
+          throw new Error(`Invalid translation offset for holon ${item.holonId}.`);
+        }
+        if (offset.rotationZDegrees !== undefined && (!Number.isFinite(offset.rotationZDegrees) || Math.abs(offset.rotationZDegrees) > 360)) {
+          throw new Error(`Invalid rotationZDegrees for holon ${item.holonId}.`);
+        }
+        if (offset.uniformScale !== undefined && (!Number.isFinite(offset.uniformScale) || offset.uniformScale <= 0 || offset.uniformScale > 100)) {
+          throw new Error(`Invalid uniformScale for holon ${item.holonId}.`);
+        }
+      }
+      const child = this.get(holon.childSceneId);
+      this.idle(child);
+      const childAcceptedFinal = child.stage === "completed" ||
+        (child.stage === "best_effort" && (!child.plan?.workflow || Boolean(child.acceptedStageGaps?.some((gap) => gap.phase === "final"))));
+      const childBestPath = this.path(child, "best.blend");
+      if (!childAcceptedFinal || !existsSync(childBestPath)) {
+        throw new Error(`Child scene ${child.id} for holon ${holon.holonId} must complete final verification before assembly.`);
+      }
+      const tempBlendPath = this.path(scene, `assemble-src-${holon.holonId}.blend`);
+      copyFileSync(childBestPath, tempBlendPath);
+      prepared.push({
+        item: structuredClone(item),
+        holon: structuredClone(holon),
+        childId: child.id,
+        childIteration: child.best?.iteration ?? child.iteration,
+        sourceBlendSha256: fileHash(childBestPath),
+        tempBlendPath,
+        childGraph: structuredClone(child.plan?.graph ?? []),
+      });
+    }
+    delete scene.previewedIteration;
+    delete scene.reviewEvidence;
+    this.enqueue(scene, "assemble", async () => {
+      const current = this.path(scene, "current.blend");
+      const before = this.path(scene, "checkpoint.blend");
+      copyFileSync(current, before);
+      const previousContentIteration = this.contentIteration(scene);
+      const previousGraph = structuredClone(scene.plan!.graph ?? []);
+      const previousAssembled = structuredClone(scene.assembledHolons ?? []);
+      scene.iteration++;
+      scene.pendingIteration = scene.iteration;
+      scene.pendingAttempt = { revisionId: revision?.id, phase: activeStage as StageName | undefined, previousContentIteration };
+      delete scene.inspection;
+      this.save(scene);
+      const render = `renders/iteration-${scene.iteration}.png`;
+      const [beforeGuard, afterGuard] = factorGuardCode(activeStage, scene.compositionApproved);
+      const assembleHolonIds = new Set(prepared.map((entry) => entry.holon.holonId));
+      const baseGraph = previousGraph.filter((node) => {
+        const sep = node.id.indexOf("::");
+        return sep <= 0 || !assembleHolonIds.has(node.id.slice(0, sep));
+      });
+      const workingGraph = structuredClone(baseGraph);
+      for (const entry of prepared) {
+        const parentGroup = workingGraph.find((node) => node.id === entry.holon.nodeId);
+        if (parentGroup) parentGroup.status = "built";
+        for (const childNode of entry.childGraph) {
+          const prefixedId = `${entry.holon.holonId}::${childNode.id}`;
+          workingGraph.push({
+            id: prefixedId,
+            label: `[${entry.holon.holonId}] ${childNode.label}`,
+            kind: childNode.kind,
+            parentId: childNode.parentId ? `${entry.holon.holonId}::${childNode.parentId}` : entry.holon.nodeId,
+            blenderObjectNames: [],
+            description: childNode.description,
+            status: childNode.status,
+            ...(childNode.sceneRole ? { sceneRole: childNode.sceneRole } : {}),
+            ...(childNode.relations?.length ? {
+              relations: childNode.relations.map((rel) => ({
+                targetId: `${entry.holon.holonId}::${rel.targetId}`,
+                description: rel.description,
+              })),
+            } : {}),
+          });
+        }
+      }
+      scene.plan!.graph = workingGraph;
+      const scoring = scene.plan?.relations?.length ? this.spatialRequest(scene) : undefined;
+      const template = readFileSync(new URL("../../runtime/blender/assemble.py", import.meta.url), "utf8");
+      const assemblePayload = prepared.map((entry) => {
+        const childObjectNodeMap: Record<string, string> = {};
+        for (const node of entry.childGraph) {
+          for (const objName of node.blenderObjectNames) childObjectNodeMap[objName] = node.id;
+        }
+        return {
+          holonId: entry.holon.holonId,
+          nodeId: entry.holon.nodeId,
+          childBlend: entry.tempBlendPath,
+          localOrigin: entry.holon.localOrigin,
+          transformOffset: entry.item.transformOffset ?? {},
+          childNodeIds: entry.childGraph.map((node) => node.id),
+          childObjectNodeMap,
+        };
+      });
+      const assembleCode = template.replace("__ASSEMBLE_ITEMS__", py(JSON.stringify(assemblePayload)));
+      try {
+        scene.summary = await this.blender.execute(`
+bpy.ops.wm.open_mainfile(filepath=${py(current)})
+${assembleCode}
+${beforeGuard}
+${referenceCamerasCode(this.referenceCameras(scene).map(view => view.cameraName))}
+${afterGuard}
+bpy.ops.wm.save_as_mainfile(filepath=${py(current)})
+${renderCode(this.path(scene, render), this.workflowState(scene).presentation.mode === "structural")}
+${this.referenceRenderCode(scene, render)}
+${sceneSummaryCode(this.summaryOptionsForScene(scene))}
+result["assembledReports"] = _assembled_reports
+${scoring ? spatialEvaluationCode(scoring) : ""}
+${this.referenceMeasurementCode(scene, render)}`, scene.id);
+        const reports = (scene.summary.assembledReports as {
+          holonId: string;
+          nodeId: string;
+          collectionName: string;
+          importedObjectNames: string[];
+          nodeObjectMap?: Record<string, string[]>;
+        }[] | undefined) ?? [];
+        delete scene.summary.assembledReports;
+        const usedNames = new Set(workingGraph.flatMap((node) => node.blenderObjectNames));
+        const nextAssembled = previousAssembled.filter((record) => !assembleHolonIds.has(record.holonId));
+        for (const entry of prepared) {
+          const report = reports.find((item) => item.holonId === entry.holon.holonId);
+          const nodeObjectMap = report?.nodeObjectMap ?? {};
+          for (const [mappedNodeId, names] of Object.entries(nodeObjectMap)) {
+            const uniqueNames = names.filter((name) => !usedNames.has(name));
+            for (const name of uniqueNames) usedNames.add(name);
+            let targetNode = workingGraph.find((node) => node.id === mappedNodeId);
+            if (!targetNode && mappedNodeId === entry.holon.nodeId && uniqueNames.length) {
+              targetNode = {
+                id: `${entry.holon.holonId}::assembled`,
+                label: `[${entry.holon.holonId}] Assembled Objects`,
+                kind: "object",
+                parentId: entry.holon.nodeId,
+                blenderObjectNames: [],
+                description: `Objects assembled from holon ${entry.holon.holonId}`,
+                status: "built",
+              };
+              workingGraph.push(targetNode);
+            } else if (targetNode?.kind === "group" && uniqueNames.length) {
+              const fallbackNode: SceneNode = {
+                id: `${entry.holon.holonId}::assembled`,
+                label: `[${entry.holon.holonId}] Assembled Objects`,
+                kind: "object",
+                parentId: entry.holon.nodeId,
+                blenderObjectNames: uniqueNames,
+                description: `Objects assembled from holon ${entry.holon.holonId}`,
+                status: "built",
+              };
+              workingGraph.push(fallbackNode);
+              continue;
+            }
+            if (targetNode && uniqueNames.length) {
+              targetNode.blenderObjectNames = uniqueNames;
+              if (targetNode.status !== "effect_only") targetNode.status = "built";
+            }
+          }
+          nextAssembled.push({
+            holonId: entry.holon.holonId,
+            nodeId: entry.holon.nodeId,
+            childSceneId: entry.childId,
+            childIteration: entry.childIteration,
+            sourceBlendSha256: entry.sourceBlendSha256,
+            collectionName: report?.collectionName ?? `Holon_${entry.holon.holonId}`,
+            importedObjectNames: report?.importedObjectNames ?? [],
+            assembledAt: new Date().toISOString(),
+          });
+        }
+        scene.assembledHolons = nextAssembled;
+        scene.render = render;
+        scene.renderMode = this.workflowState(scene).presentation.mode;
+        scene.summary.relationChecks = checkRelations(scene.plan?.relations ?? [], scene.summary.relationBounds,
+          (scene.summary.spatialEvaluation as { results: SpatialScore[] } | undefined)?.results);
+        this.readReferenceMeasurements(scene, scene.summary);
+        scene.inspection = { id: randomUUID(), iteration: scene.iteration, stage: activeStage ?? "scene", summary: scene.summary };
+        this.recordSpatialInspection(scene);
+        scene.currentContentIteration = scene.iteration;
+        if (revision) revision.spent++;
+        else if (scene.stageAllowances && activeStage && scene.stageAllowances[activeStage as StageName]?.spent !== null) {
+          scene.stageAllowances[activeStage as StageName]!.spent!++;
+        }
+        scene.stage = "review";
+        delete scene.appearanceSearch;
+        delete scene.pendingIteration;
+        delete scene.pendingAttempt;
+      } catch (error) {
+        try {
+          await this.blender.execute(`import shutil
+shutil.copyfile(${py(before)}, ${py(current)})
+bpy.ops.wm.open_mainfile(filepath=${py(current)})`, scene.id);
+        } catch {
+          copyFileSync(before, current);
+          this.markRecoveryFailure();
+          throw new Error("Blender recovery failed. Stop and restart the dedicated Blender bridge and service before continuing.");
+        }
+        scene.iteration--;
+        scene.currentContentIteration = previousContentIteration;
+        scene.plan!.graph = previousGraph;
+        scene.assembledHolons = previousAssembled.length ? previousAssembled : undefined;
+        delete scene.pendingIteration;
+        delete scene.pendingAttempt;
+        scene.stage = "edit";
+        throw error;
+      } finally {
+        for (const entry of prepared) {
+          if (existsSync(entry.tempBlendPath)) unlinkSync(entry.tempBlendPath);
+        }
       }
     });
     return scene;
@@ -1120,14 +1679,20 @@ bpy.ops.wm.open_mainfile(filepath=${py(current)})`);
     const measured = scene.inspection.summary.referenceMeasurements as ReferenceMeasurement[] | undefined;
     const referenceMeasurements = checks.map(check =>
       measured?.find(item => item.id === check.id) ?? measureReferenceChecks([check])[0]!);
+    const holonBoundsCheck = scene.inspection.summary.holonBoundsCheck as HolonBoundsCheck | undefined;
+    const holonPortChecks = scene.inspection.summary.holonPortChecks as HolonPortCheck[] | undefined;
     const revision = this.activeRevision(scene);
     const reviewed: Review = { ...input, spatialReport: scene.inspection.spatialReport,
       phase: workflowStage?.name, revisionId: revision?.id ?? scene.confirmationRevisionId,
       ...(anchors ? { alignmentMaxError } : {}),
-      ...(checks.length ? { referenceMeasurements } : {}) };
+      ...(checks.length ? { referenceMeasurements } : {}),
+      ...(holonBoundsCheck ? { holonBoundsCheck } : {}),
+      ...(holonPortChecks ? { holonPortChecks } : {}) };
     const passes = (review: Review): boolean => passesReview(review, scene.plan!.visualThreshold);
     const quality = (review: Review): number[] => [
       Number(passes(review)),
+      -(Number(review.holonBoundsCheck?.status === "failed")),
+      -(review.holonPortChecks ?? []).filter(item => item.status !== "passed").length,
       -(Number((review.alignmentMaxError ?? 0) > MAX_ANCHOR_ERROR)),
       -(review.referenceEvidence ?? []).filter(item => item.matches === false).length,
       -(review.referenceMeasurements ?? []).filter(item => item.status !== "passed").length,
@@ -1162,11 +1727,35 @@ bpy.ops.wm.open_mainfile(filepath=${py(current)})`);
     if (!workflowStage && attempts === 5 && better && input.repairable) scene.extended = true;
     const stop = scene.compositionRevalidation || scene.noImprovement >= 2 || attempts >= limit ||
       (!workflowStage && attempts >= 5 && !scene.extended);
+    const autonomousSubscene = Boolean(scene.parentSceneId) && scene.autonomousComposition === true;
     if (revision && accepted) {
       this.finishRevision(scene, revision);
     } else if (workflowStage) {
       if (!better) this.restoreBest(scene);
-      if (!accepted || workflowStage.name === "composition") {
+      if (autonomousSubscene) {
+        if (accepted) {
+          if (workflowStage.name === "composition" && !this.reviewViewsReady(scene)) {
+            scene.remainingGaps = [];
+            scene.stage = "awaiting_review";
+            this.enqueueReviewViews(scene);
+          } else if (workflowStage.name === "final") {
+            delete scene.remainingGaps;
+            scene.stage = "completed";
+          } else {
+            if (workflowStage.name === "composition") scene.compositionApproved = true;
+            this.advanceWorkflow(scene);
+          }
+        } else if (stop) {
+          scene.remainingGaps = reviewIssues(scene.best!, scene.plan.visualThreshold).map(item => item.id);
+          scene.stage = "awaiting_review";
+          if (workflowStage.name === "composition" && !this.reviewViewsReady(scene)) this.enqueueReviewViews(scene);
+        } else {
+          scene.remainingGaps = reviewIssues(scene.best!, scene.plan.visualThreshold).map(item => item.id);
+          scene.reviewFeedback = reviewed.nextAction;
+          this.invalidateEvidence(scene);
+          scene.stage = "edit";
+        }
+      } else if (!accepted || workflowStage.name === "composition") {
         scene.remainingGaps = reviewIssues(scene.best!, scene.plan.visualThreshold).map(item => item.id);
         scene.stage = "awaiting_review";
         if (workflowStage.name === "composition") this.enqueueReviewViews(scene);
@@ -1223,9 +1812,9 @@ bpy.ops.wm.open_mainfile(filepath=${py(current)})`);
 bpy.ops.wm.open_mainfile(filepath=${py(this.path(scene, "current.blend"))})
 ${renderCode(this.path(scene, render), true)}
 ${this.referenceRenderCode(scene, render)}
-${sceneSummaryCode()}
+${sceneSummaryCode(this.summaryOptionsForScene(scene))}
 ${scene.plan?.relations?.length ? spatialEvaluationCode(this.spatialRequest(scene)) : ""}
-${this.referenceMeasurementCode(scene, render)}`);
+${this.referenceMeasurementCode(scene, render)}`, scene.id);
       scene.render = render;
       scene.renderMode = "structural";
       scene.summary.relationChecks = checkRelations(scene.plan?.relations ?? [], scene.summary.relationBounds,
@@ -1307,14 +1896,39 @@ ${this.referenceMeasurementCode(scene, render)}`);
     for (const view of views) if (existsSync(this.path(scene, view))) unlinkSync(this.path(scene, view));
     const source = this.path(scene, target.source === "current" ? "current.blend" : "best.blend");
     const paths = views.map((name) => this.path(scene, name));
+    const envelopeNodes = (scene.plan?.graph ?? []).filter((node) => node.sceneRole === "background_envelope");
+    const envelopeNodeIds = envelopeNodes.map((node) => node.id);
+    const envelopeNames = envelopeNodes.flatMap((node) => node.blenderObjectNames);
     await this.blender.execute(`
 import math
 from mathutils import Vector
 bpy.ops.wm.open_mainfile(filepath=${py(source)})
 scene = bpy.context.scene
+envelope_node_ids = set(${py(envelopeNodeIds)})
+envelope_names = set(${py(envelopeNames)})
+def _is_background_envelope(obj):
+    cur = obj
+    while cur is not None:
+        if cur.get("scene_role") == "background_envelope":
+            return True
+        if cur.get("scene_node_id") in envelope_node_ids or cur.name in envelope_names:
+            return True
+        cur = cur.parent
+    return False
+
 meshes = [obj for obj in scene.objects if obj.type == "MESH" and not obj.hide_render]
-focus = [obj for obj in meshes if not (any(word in obj.name.lower() for word in ('ground','floor','backdrop','background','wall','ceiling')) and min(obj.dimensions) <= max(obj.dimensions)*0.08)] or meshes
+non_envelope = [obj for obj in meshes if not _is_background_envelope(obj)]
+non_substrate = [obj for obj in non_envelope if not bool(obj.get("scene_substrate_patch")) and obj.name != "Substrate_Reference_Patch"]
+candidates = non_substrate or non_envelope or meshes
+focus = [obj for obj in candidates if not (any(word in obj.name.lower() for word in ('ground','floor','backdrop','background','wall','ceiling')) and min(obj.dimensions) <= max(obj.dimensions)*0.08)] or candidates
 points = [obj.matrix_world @ Vector(corner) for obj in focus for corner in obj.bound_box]
+for inst in scene.objects:
+    if inst.type == "EMPTY" and inst.instance_type == "COLLECTION" and inst.instance_collection is not None and not inst.hide_render and not _is_background_envelope(inst):
+        for proto in inst.instance_collection.all_objects:
+            if proto.type == "MESH" and not proto.hide_render:
+                mat = inst.matrix_world @ proto.matrix_local
+                for corner in proto.bound_box:
+                    points.append(mat @ Vector(corner))
 center = (Vector(tuple(min(p[i] for p in points) for i in range(3))) + Vector(tuple(max(p[i] for p in points) for i in range(3)))) / 2 if points else Vector((0, 0, 0))
 radius = max((point - center).length for point in points) if points else 2.0
 radius = max(radius, 0.5)
@@ -1325,8 +1939,11 @@ scene.render.resolution_x = max(1, round(scene.render.resolution_x * scale))
 scene.render.resolution_y = max(1, round(scene.render.resolution_y * scale))
 scene.render.filepath = ${py(paths[0])}
 bpy.ops.render.render(write_still=True)
-# Auxiliary structural views cut away the room envelope so an exterior camera
-# cannot inspect only an opaque wall or ceiling. The main camera above retains it.
+# Auxiliary structural views cut away the room or open-world background envelope so an exterior camera
+# cannot inspect only an opaque wall, ceiling, or 1000m horizon shell. The main camera above retains it.
+for obj in scene.objects:
+    if _is_background_envelope(obj):
+        obj.hide_render = True
 for obj in meshes:
     if any(word in obj.name.lower() for word in ('wall','ceiling','backdrop','background')) or ('window' in obj.name.lower() and 'glass' in obj.name.lower()): obj.hide_render = True
 scene.render.resolution_x = 512
@@ -1345,7 +1962,7 @@ for direction, path in zip(((0,-1,0), (-1,0,0), (0,0,1), (1,-1,0.7)), ${py(paths
     scene.render.filepath = path
     bpy.ops.render.render(write_still=True)
 result = {"reviewViews": 5}
-`);
+`, scene.id);
     scene.reviewEvidence = { source: target.source, iteration: target.iteration,
       ...(target.contentIteration !== undefined ? { contentIteration: target.contentIteration } : {}),
       ...(target.revisionId ? { revisionId: target.revisionId } : {}), phase: this.workflowState(scene).phase };
@@ -1482,7 +2099,7 @@ result = {"reviewViews": 5}
     const requests = lightingBakeRequests(lightingBakes?.map(bake => ({ ...bake, mode: bake.mode ?? "lightmap" })) ??
       scene.bake?.lightingBakes ?? scene.exportLighting ?? []);
     this.enqueue(scene, "bake", async () => {
-      scene.bake = { ...await prepareBake(this.blender, this.path(scene, "best.blend"), this.path(scene, "."), requests),
+      scene.bake = { ...await prepareBake(this.blender, this.path(scene, "best.blend"), this.path(scene, "."), requests, true, scene.id),
         iteration: target.iteration };
     });
     return scene;
@@ -1533,7 +2150,7 @@ result = {"reviewViews": 5}
     this.enqueue(scene, preview ? "preview" : "export", async () => {
       if (preview && !this.reviewViewsReady(scene)) await this.generateReviewViews(scene, target);
       const blend = target.source === "current" ? "current.blend" : "best.blend";
-      const bake = preview ? undefined : await prepareBake(this.blender, this.path(scene, blend), this.path(scene, "."), bakes);
+      const bake = preview ? undefined : await prepareBake(this.blender, this.path(scene, blend), this.path(scene, "."), bakes, true, scene.id);
       if (bake) {
         scene.bake = { ...bake, iteration };
         for (const map of bake.lightmaps) copyFileSync(this.path(scene, `${bake.directory}/${map.uri}`), `${directory}/${map.uri}`);
@@ -1545,11 +2162,11 @@ result = {"reviewViews": 5}
         .replace("__PREVIEW_APPEARANCE__", py(appearance))
         .replace("__STRUCTURAL_PREVIEW__", preview ? "True" : "False")
         .replace("__REFERENCE_CAMERA_NAMES__", py(this.referenceCameras(scene).map(view => view.cameraName)));
-      await this.blender.execute(code);
+      await this.blender.execute(code, scene.id);
       const alignment = writeGraphExport(directory, iteration, scene.plan?.graph ?? [], scene.stage, scene.remainingGaps ?? [], {
         blend, render: preview ? "review-main.png" : "best.png", kind: target.source, purpose: target.purpose, phase: state.phase,
         revisionId: target.revisionId, contentIteration: target.contentIteration,
-      }, this.path(scene, "."), scene.plan?.relations ?? []);
+      }, this.path(scene, "."), scene.plan?.relations ?? [], (scene.plan?.holons ?? []).map(({ holonId, nodeId }) => ({ holonId, nodeId })));
       scene[marker] = iteration;
       if (!preview) {
         scene.exportAlignment = alignment;
@@ -1580,7 +2197,7 @@ result = {"reviewViews": 5}
         const output = this.path(scene, directory);
         mkdirSync(output, { recursive: true });
         // ThreeRT uses the materials-only copy, keeping baked illumination out of physical emitters.
-        const bake = await prepareBake(this.blender, this.path(scene, "best.blend"), this.path(scene, "."), [], false);
+        const bake = await prepareBake(this.blender, this.path(scene, "best.blend"), this.path(scene, "."), [], false, scene.id);
         const template = exportTemplate();
         const code = template.replace("__SOURCE_BLEND__", py(this.path(scene, "best.blend")))
           .replace("__OUTPUT_DIRECTORY__", py(output))
@@ -1588,7 +2205,7 @@ result = {"reviewViews": 5}
           .replace("__BAKE_METADATA_JSON__", py(JSON.stringify(bake)))
           .replace("__PREVIEW_APPEARANCE__", py(scene.exportAppearance ?? {})).replace("__STRUCTURAL_PREVIEW__", "False")
           .replace("__REFERENCE_CAMERA_NAMES__", py(this.referenceCameras(scene).map(view => view.cameraName)));
-        await this.blender.execute(code);
+        await this.blender.execute(code, scene.id);
         state.warnings = await renderThreeRT(output, capability.binary);
         state.status = "done";
       } catch (error) {
@@ -1648,16 +2265,16 @@ result = {"reviewViews": 5}
       let output: Record<string, unknown>;
       try {
         output = await this.blender.execute(template.replace("__SKILL_REQUEST__", py(JSON.stringify({ code: candidate.code, kind: candidate.kind,
-          fixtures: [...candidate.fixtures, ...regressionFixtures] }))));
+          fixtures: [...candidate.fixtures, ...regressionFixtures] }))), scene.id);
       } catch (error) {
         finish([], undefined, error instanceof Error ? error.message : String(error));
         throw error;
       } finally {
         try {
-          await this.blender.execute(`bpy.ops.wm.open_mainfile(filepath=${py(current)})`);
+          await this.blender.execute(`bpy.ops.wm.open_mainfile(filepath=${py(current)})`, scene.id);
           if (fileHash(current) !== before) throw new Error("Skill validation changed its source checkpoint.");
         } catch {
-          this.recoveryRequired = true;
+          this.markRecoveryFailure();
           finish([], undefined, "Blender recovery failed; restart the dedicated bridge and service.");
           throw new Error("Blender recovery failed; restart the dedicated bridge and service.");
         }
@@ -1739,6 +2356,81 @@ result = {"reviewViews": 5}
     return [...new Set(files.filter((item): item is string => Boolean(item)))];
   }
 
+  private recentTrajectory(scene: Scene): IterationDigest[] {
+    return scene.reviews.slice(-3).map((review) => {
+      let measuredChecks: RelationCheck[] = [];
+      if (review.spatialReport) {
+        try {
+          const parsed = JSON.parse(readFileSync(this.path(scene, review.spatialReport), "utf8")) as { relationChecks?: RelationCheck[] };
+          measuredChecks = parsed.relationChecks ?? [];
+        } catch { /* Ignore missing historical measurement files. */ }
+      }
+      return {
+        iteration: review.iteration,
+        phase: review.phase ?? "scene",
+        visualScore: review.visualScore,
+        passedCriteriaIds: review.criteria.filter((c) => c.passed).map((c) => c.id),
+        failedCriteriaIds: review.criteria.filter((c) => !c.passed).map((c) => c.id),
+        failedRelations: (review.relationReviews ?? [])
+          .filter((rel) => !rel.passed)
+          .map((rel) => {
+            const check = measuredChecks.find((c) => c.relationId === rel.relationId);
+            return {
+              relationId: rel.relationId,
+              ...(check?.error !== undefined ? { error: Math.round(check.error * 1000) / 1000 } : {}),
+              ...(check?.tolerance !== undefined ? { tolerance: check.tolerance } : {}),
+            };
+          }),
+        failedReferenceChecks: (review.referenceMeasurements ?? [])
+          .filter((item) => item.status !== "passed")
+          .map((item) => ({
+            id: item.id,
+            ...(item.maxError !== undefined ? { maxError: Math.round(item.maxError * 1000) / 1000 } : {}),
+            tolerance: item.tolerance,
+          })),
+        regressions: review.regressions.slice(0, 3).map((text) => text.slice(0, 80)),
+        repairs: (review.repairs ?? []).slice(0, 3).map((text) => text.slice(0, 80)),
+      };
+    });
+  }
+
+  private readySceneIds(scene: Scene): string[] {
+    let root: Scene = scene;
+    const seenUp = new Set<string>([root.id]);
+    while (root.parentSceneId && this.scenes.has(root.parentSceneId) && !seenUp.has(root.parentSceneId)) {
+      seenUp.add(root.parentSceneId);
+      root = this.scenes.get(root.parentSceneId)!;
+    }
+    const isDone = (target: Scene): boolean =>
+      target.stage === "completed" ||
+      (target.stage === "best_effort" && (!target.plan?.workflow || Boolean(target.acceptedStageGaps?.some((gap) => gap.phase === "final"))));
+    const isBusy = (target: Scene): boolean => Boolean(target.job && ["queued", "running"].includes(target.job.status));
+    const ready: string[] = [];
+    const visited = new Set<string>();
+    const visit = (node: Scene): void => {
+      if (visited.has(node.id) || isDone(node)) return;
+      visited.add(node.id);
+      const holons = node.plan?.holons ?? [];
+      if (!holons.length || node.iteration < 1 || !node.graphReview?.checks.every((check) => check.passed)) {
+        if (!isBusy(node)) ready.push(node.id);
+        return;
+      }
+      const children = holons.map((holon) => (holon.childSceneId ? this.scenes.get(holon.childSceneId) : undefined));
+      if (children.every((child) => child !== undefined && isDone(child))) {
+        if (!isBusy(node)) ready.push(node.id);
+        return;
+      }
+      if ((node.stage === "review" || children.some((child) => child === undefined)) && !isBusy(node)) {
+        ready.push(node.id);
+      }
+      for (const child of children) {
+        if (child) visit(child);
+      }
+    };
+    visit(root);
+    return [...new Set(ready)];
+  }
+
   snapshot(scene: Scene, origin: string): Record<string, unknown> {
     const { token, reference: _, references: __, spatialLibrary, bestReferenceRender: ___, ...publicScene } = scene;
     const workflowState = this.workflowState(scene);
@@ -1752,10 +2444,13 @@ result = {"reviewViews": 5}
       return { ...view, default: view.reference === REFERENCE_ASSETS[0], renderUrl: file ? url(file) : null };
     });
     const { binary: _binary, ...threeRT } = { binary: undefined, ...threeRTCapability() };
+    const hasHolarchy = Boolean(scene.plan?.holons?.length || scene.parentSceneId);
     return {
       ...publicScene,
       exportAlignment: scene.exportVersion && scene.exportedIteration === scene.best?.iteration ? scene.exportAlignment : undefined,
       workflowState,
+      recentTrajectory: this.recentTrajectory(scene),
+      ...(hasHolarchy ? { readySceneIds: this.readySceneIds(scene) } : {}),
       spatialLibrary: spatialLibrary ? { builtin: { id: spatialLibrary.builtin.id, hash: spatialLibrary.builtin.hash }, bindings: spatialLibrary.bindings } : undefined,
       affectedRelations: relationsForScope(scene.plan?.graph ?? [], scene.plan?.relations ?? [], this.activeRevision(scene)?.request.scopeNodeIds ?? []),
       threeRT,

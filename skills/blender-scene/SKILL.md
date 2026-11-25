@@ -40,6 +40,19 @@ Python reward selection, bounded `scene_optimize` search and the spatial
 specialization of library learning; this Skill retains all scene workflow and
 approval responsibilities.
 
+For large-scale or open-world scenes (horizontal span > 120 m, 3+ spatially
+separated clusters such as village/bridge/harbor/mountain valley, or > 200
+scattered instances), read [open-world holarchy](references/open-world-holarchy.md)
+before planning. Build the shared terrain/road/water substrate first, extract
+bounded child holon scenes via `scene_extract_substrate`, iterate ready child
+scenes in `Generator ↔ Critic` waves, and assemble verified child collections
+back into the parent scene with `scene_assemble` before the mandatory root
+composition user approval. Use `sceneRole: "background_envelope"` on distant
+sky/mountain shells so five-view exterior cameras are never occluded,
+`sceneRole: "volume_effect"` (`status: "effect_only"`) on meshless fog/shaft
+volumes, and `Collection Instance` (`instance_type = "COLLECTION"`) for dense
+vegetation or rock scatter.
+
 For a scene request, this Skill coordinates the whole scene. Provider generation
 is an asset substep; after successful delivery, return to the
 [asset workflow](references/assets.md) and continue the frozen scene plan.

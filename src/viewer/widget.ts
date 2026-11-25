@@ -233,7 +233,7 @@ function selectNode(id: string, focus = true) {
   el("selection-label").textContent = node?.label ?? "";
   if (!node) { el("graph-detail").textContent = ""; updateSelectionBox(); return; }
   const missing = [...nodeDescendants(node.id)].filter((childId) =>
-    graphNodes.some((item) => item.id === childId && item.kind !== "group" && item.status !== "renderable"));
+    graphNodes.some((item) => item.id === childId && item.kind !== "group" && item.status !== "renderable" && item.status !== "effect_only"));
   el("graph-detail").textContent = `${node.description}${missing.length ? ` · ${missing.length} node(s) unavailable in preview` : ""}`;
   if (viewer) { preferredBackend = "web"; setMode("3d"); if (focus) focusNode(id); else updateSelectionBox(); }
   else message("Preview is not ready; the Scene Graph remains available.");

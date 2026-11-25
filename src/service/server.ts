@@ -59,7 +59,8 @@ const criterion = z.object({
 const graphNode = z.object({
   id: z.string().min(1).max(100), label: z.string().min(1).max(200), kind: z.enum(["group", "object", "part"]),
   parentId: z.string().min(1).nullable(), blenderObjectNames: z.array(z.string().min(1).max(256)).max(100),
-  description: z.string().max(2000), status: z.enum(["planned", "built", "hidden", "unsupported"]).optional(),
+  description: z.string().max(2000), status: z.enum(["planned", "built", "hidden", "unsupported", "effect_only"]).optional(),
+  sceneRole: z.enum(["subject", "terrain", "background_envelope", "scatter_layer", "volume_effect"]).optional(),
   relations: z.array(z.object({ targetId: z.string().min(1), description: z.string().min(1).max(1000) })).optional(),
 });
 const relationNode = z.object({
@@ -72,8 +73,40 @@ const relationNode = z.object({
   minScore: z.number().min(0).max(1).optional(), parameters: z.record(z.string(), z.number()).optional(),
 });
 // Homogeneous array schemas let Codex discover tools that accept fixed-length vectors.
+const vec3 = z.array(z.number()).length(3).transform(value => value as [number, number, number]);
 const imageBox = z.array(z.number()).length(4).transform(value => value as ImageBox);
 const imagePoint = z.array(z.number().min(0).max(1)).length(2).transform(value => value as ImagePoint);
+const holonPortSchema = z.object({
+  id: z.string().min(1).max(80),
+  kind: z.enum(["road", "gate", "bridge", "waterway", "sightline", "contact"]),
+  worldPosition: vec3,
+  worldDirection: vec3,
+  tolerance: z.number().positive().max(100),
+});
+const holonCroppedReferenceSchema = z.object({
+  sourceReference: z.enum(REFERENCE_ASSETS),
+  cropBox: imageBox,
+  label: z.string().min(1).max(200),
+});
+const holonSpecSchema = z.object({
+  holonId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
+  nodeId: z.string().min(1).max(100),
+  summary: z.string().min(1).max(2000),
+  worldBounds: z.object({ min: vec3, max: vec3 }),
+  localOrigin: vec3,
+  groundMargin: z.number().min(0).max(500).optional(),
+  ports: z.array(holonPortSchema).max(32).optional(),
+  croppedReferences: z.array(holonCroppedReferenceSchema).max(6).optional(),
+  childSceneId: z.string().regex(/^scene_[a-f0-9-]+$/).optional(),
+});
+const assembleItemSchema = z.object({
+  holonId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
+  transformOffset: z.object({
+    translation: vec3.optional(),
+    rotationZDegrees: z.number().min(-360).max(360).optional(),
+    uniformScale: z.number().positive().max(100).optional(),
+  }).optional(),
+});
 const referenceCheck = z.object({
   id: z.string().trim().min(1).max(80), reference: z.enum(REFERENCE_ASSETS),
   nodeId: z.string().min(1).max(100), tolerance: z.number().positive().max(1),
@@ -139,24 +172,30 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   };
   server.registerTool("scene_create", {
     title: "Create Blender scene",
-    description: "Create an empty task-owned scene with up to 6 host-provided reference images of the same scene. Pass images in attachment order. When original indices are available, pass attachmentNumber for every image. The first image sets the primary reference and default camera. For multiple images, scene_get supplies one camera name per image. A request to match an angle or appearance in another image applies to its own camera and does not reorder the attachments. Optional labels identify views. Legacy reference accepts one image; pass only one input form. Image-based requests require their images. Async: poll scene_get with images=none until done, then inspect references once with scene_get images=references and freeze a plan.",
+    description: "Create an empty task-owned scene with up to 6 host-provided reference images of the same scene. Pass images in attachment order. When original indices are available, pass attachmentNumber for every image. The first image sets the primary reference and default camera. For multiple images, scene_get supplies one camera name per image. A request to match an angle or appearance in another image applies to its own camera and does not reorder the attachments. Optional labels identify views. Legacy reference accepts one image; pass only one input form. Image-based requests require their images. For open-world holons with a shared terrain substrate, prefer scene_extract_substrate after building the parent substrate. Async: poll scene_get with images=none until done, then inspect references once with scene_get images=references and freeze a plan.",
     inputSchema: {
       prompt: z.string().min(1).max(20000).describe("Copy the user’s scene request verbatim. Put observations and inferred camera adjustments in scene_plan."),
       reference: referenceFile.optional(),
       references: z.array(referenceFile).min(1).max(6).optional(),
+      parentSceneId: z.string().regex(/^scene_[a-f0-9-]+$/).optional(),
+      holonId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/).optional(),
     },
     annotations: { ...write, destructiveHint: false, openWorldHint: true },
     _meta: { "openai/widgetAccessible": true, "openai/fileParams": ["reference", "references"] },
-  }, (args) => guarded(() => result(store.create(args.prompt, args.reference, args.references))));
+  }, (args) => guarded(() => result(store.create(args.prompt, args.reference, args.references, {
+    parentSceneId: args.parentSceneId,
+    holonId: args.holonId,
+  }))));
   server.registerTool("scene_plan", {
     title: "Plan Blender scene",
-    description: "Freeze global criteria, steps, a Scene Graph, asset requirements and ordered stage budgets. Reconstruction requires composition and final stages. Composition always pauses for five structural views and explicit user approval; false compositionApproval is rejected. Every Blender object mapped to a graph node must carry its stable scene_node_id custom property. First geometry edit builds all major subjects. Reference anchors use normalized image-space boxes. Deeply nested arguments (graph, relations, workflow, referenceAnchors, referenceChecks) also accept JSON-encoded strings. Requires planning stage.",
+    description: "Freeze global criteria, steps, a Scene Graph, asset requirements and ordered stage budgets. Reconstruction requires composition and final stages. Root composition always pauses for five structural views and explicit user approval; false compositionApproval is rejected. Child holon scenes still run composition and generate five local views, advancing autonomously only when all criteria, bounds and port checks pass. Every Blender object mapped to a graph node must carry its stable scene_node_id custom property. First geometry edit builds all major subjects (or shared substrate for open-world parent scenes with holons). Reference anchors use normalized image-space boxes. Deeply nested arguments (graph, relations, holons, workflow, referenceAnchors, referenceChecks) also accept JSON-encoded strings. Requires planning stage.",
     inputSchema: {
       ...idSchema, summary: z.string().min(1).max(10000),
       criteria: z.array(criterion).min(1).max(12),
       graph: jsonOr(z.array(graphNode).min(1).max(500)),
       relations: jsonOr(z.array(relationNode).max(500)).optional().describe("Independent relation nodes linking graph objects by explicit roles. Bind criterionIds to stages that must verify the relation. Numeric tolerances/spacing use Blender world units. Support requires subject/support roles and axis=z; alignment compares center coordinates; spacing compares sorted center gaps on axis. Semantic covers unsupported visual constraints. Skill relations require an active exact spatial_score id/hash, minScore and numeric parameters. Existing numeric types automatically pin active spatial-support/alignment/spacing rewards. Read blender-spatial for scoring and bounded search. Omit for legacy plans. Also accepts a JSON-encoded string."),
-      assets: z.array(z.object({ nodeId: z.string().min(1), kind: z.enum(["object", "structure", "existing"]), reason: z.string().min(1).max(2000) })).max(500),
+      assets: z.array(z.object({ nodeId: z.string().min(1), kind: z.enum(["object", "structure", "existing", "holon"]), reason: z.string().min(1).max(2000) })).max(500),
+      holons: jsonOr(z.array(holonSpecSchema).min(1).max(64)).optional().describe("Optional open-world Holon decomposition binding group graph nodes to bounded 3D sub-regions, spatial ports and cropped reference patches. Also accepts a JSON-encoded string."),
       workflow: jsonOr(z.object({
         stages: z.array(z.object({ name: z.enum(["geometry", "composition", "materials", "lighting", "final"]),
           criterionIds: z.array(z.string().min(1)).min(1), budget: z.number().int().min(1).max(8) })).min(1).max(5),
@@ -217,15 +256,40 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       scorerOverrides: z.array(z.object({ relationId: z.string().min(1), id: z.string().min(1), hash: z.string().regex(/^[a-f0-9]{64}$/) })).max(100).optional(),
     }, annotations: { ...write, openWorldHint: true },
   }, ({ sceneId, ...options }) => guarded(() => result(store.optimize(sceneId, options))));
+  server.registerTool("scene_extract_substrate", {
+    title: "Extract open-world holon substrate subscene",
+    description: "After building the shared terrain/road/water substrate in a reviewed parent scene with holons, slice the bounded substrate patch [min - groundMargin, max + groundMargin], translate to localOrigin (0,0,0), lock Substrate_Reference_Patch against tampering, crop local reference patches without upscaling, and create a dedicated child holon scene with Holon_Main_Camera. Updates holon.childSceneId on the parent plan. Async: poll the returned child sceneId with scene_get images=none.",
+    inputSchema: {
+      parentSceneId: z.string().regex(/^scene_[a-f0-9-]+$/),
+      holonId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
+    },
+    annotations: { ...write, destructiveHint: false, openWorldHint: true },
+  }, ({ parentSceneId, holonId }) => guarded(() => result(store.extractSubstrate(parentSceneId, holonId))));
+  server.registerTool("scene_assemble", {
+    title: "Assemble verified child holons into parent scene",
+    description: "Natively append completed child holon best.blend collections into the parent scene during geometry or composition edit. Excludes child cameras, sun lights, background envelopes and Substrate_Reference_Patch; prefixes child materials, node groups and meshes with <holonId>_ to preserve procedural Cycles shaders and modifiers without name collisions; places HolonRoot_<holonId> at localOrigin (+ optional transformOffset) and rewrites scene_node_id to <holonId>::<childNodeId>. Consumes one edit round, checkpoints, renders and requires scene_review.",
+    inputSchema: {
+      ...idSchema,
+      items: jsonOr(z.array(assembleItemSchema).min(1).max(64)).describe("Distinct verified holons to assemble into this parent scene. Also accepts a JSON-encoded string."),
+    },
+    annotations: { ...write, openWorldHint: true },
+  }, ({ sceneId, items }) => guarded(() => result(store.assemble(sceneId, items))));
   server.registerTool("scene_get", {
     title: "Inspect scene and rendered evidence",
-    description: "Read authoritative workflowState and current inspection. Use images=render for the main render, references for inputs, appearance for active candidates, none for metadata, or all for render and references. Use images=camera with referenceName for a paired render or images=alignment for the reference-check overlay (primary by default). objectName inspects one Blender object alone or with images=none. Poll with images=none during jobs.",
+    description: "Read authoritative workflowState, recentTrajectory and current inspection. Use images=render for the main render, references for inputs, review_views for the five gray structural views, appearance for active candidates, none for metadata, or all for render and references. Use images=camera with referenceName for a paired render or images=alignment for the reference-check overlay (primary by default). objectName inspects one Blender object alone or with images=none. scopeNodeId filters summary objects to one Scene Graph subtree and objectOffset paginates large scenes (300 objects per page). Poll with images=none during jobs.",
     inputSchema: {
       ...idSchema, objectName: z.string().min(1).max(256).optional(), referenceName: z.enum(REFERENCE_ASSETS).optional(),
-      images: z.enum(["none", "render", "references", "camera", "alignment", "appearance", "all"]).optional(),
+      scopeNodeId: z.string().min(1).max(100).optional(),
+      objectOffset: z.number().int().min(0).max(100000).optional(),
+      images: z.enum(["none", "render", "references", "camera", "alignment", "appearance", "review_views", "all"]).optional(),
     }, annotations: read, _meta: { "openai/widgetAccessible": true },
-  }, ({ sceneId, objectName, referenceName, images }) => guarded(async () => {
-    if (objectName && (referenceName || images && images !== "none")) throw new Error("Inspect an object alone or with images=none.");
+  }, ({ sceneId, objectName, referenceName, scopeNodeId, objectOffset, images }) => guarded(async () => {
+    if (objectName && (referenceName || scopeNodeId || objectOffset !== undefined || images && images !== "none")) {
+      throw new Error("Inspect an object alone or with images=none.");
+    }
+    if ((scopeNodeId || objectOffset !== undefined) && (referenceName || images && images !== "none")) {
+      throw new Error("Use scopeNodeId or objectOffset with images=none.");
+    }
     if (referenceName && images && !["references", "camera", "alignment"].includes(images)) {
       throw new Error("Select a reference with images=references, images=camera, or images=alignment.");
     }
@@ -238,9 +302,25 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       return { content: [{ type: "text", text: JSON.stringify(snapshot) }], structuredContent: snapshot };
     }
     if (scene.job && ["queued", "running"].includes(scene.job.status)) return output;
+    if (scopeNodeId || objectOffset !== undefined) {
+      const scopedSummary = await store.inspectSummary(sceneId, { scopeNodeId, objectOffset });
+      const snapshot = { ...output.structuredContent, scopedSummary };
+      return { content: [{ type: "text", text: JSON.stringify(snapshot) }], structuredContent: snapshot };
+    }
     const references = store.referenceImages(scene);
     if (referenceName && !references.some((image) => image.assetName === referenceName)) throw new Error("Reference image is unavailable.");
     const selection = images ?? "all";
+    if (selection === "review_views") {
+      const readyViews = (output.structuredContent?.reviewViews as string[] | undefined) ?? [];
+      if (readyViews.length !== 5) throw new Error("Structural review views are not ready for the current checkpoint.");
+      for (const view of readyViews) {
+        output.content.push(
+          { type: "text", text: `Structural review view · ${view}` },
+          { type: "image", mimeType: "image/png", data: (await readFile(store.path(scene, view))).toString("base64") },
+        );
+      }
+      return output;
+    }
     if (selection === "alignment") {
       const reference = referenceName ?? REFERENCE_ASSETS[0];
       const evidence = store.referenceAlignmentEvidence(scene, reference);
@@ -653,6 +733,9 @@ export function startServer() {
     await new Promise<void>(done => http.close(() => done()));
     await Promise.allSettled(activeMcp);
     await store.settled();
+    if ("shutdown" in store.blender && typeof store.blender.shutdown === "function") {
+      await store.blender.shutdown();
+    }
   }
   return { http, store, shutdown };
 }

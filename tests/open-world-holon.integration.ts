@@ -1,0 +1,756 @@
+import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { PNG } from "pngjs";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { BlenderClient } from "../src/service/blender.js";
+import { readGlbSummary } from "../src/service/graph-export.js";
+
+type CallFn = (name: string, args: Record<string, unknown>) => Promise<CallToolResult>;
+type PollFn = (id: string, expectedStatus?: string) => Promise<Record<string, any>>;
+
+function makeReferencePng(width: number, height: number): Buffer {
+  const png = new PNG({ width, height });
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (width * y + x) * 4;
+      png.data[i] = Math.round((x / width) * 200) + 30;
+      png.data[i + 1] = Math.round((y / height) * 180) + 40;
+      png.data[i + 2] = 140;
+      png.data[i + 3] = 255;
+    }
+  }
+  return PNG.sync.write(png);
+}
+
+export async function testOpenWorldHolonPipeline(
+  call: CallFn,
+  poll: PollFn,
+  blender: BlenderClient,
+  root: string,
+  origin: string,
+): Promise<Record<string, unknown>> {
+  const refPath = join(root, "open-world-overview.png");
+  await writeFile(refPath, makeReferencePng(160, 120));
+
+  // 1. Create parent open-world scene
+  const created = await call("scene_create", {
+    prompt: "Open-world alpine valley with north cottage village, 1000-tree pine grove, 1300m mountain horizon shell, and valley fog",
+    reference: { local_path: refPath, file_id: "open-world-ref-1", label: "Valley overview" },
+  });
+  assert.equal(created.isError, undefined, JSON.stringify(created.content));
+  const parentInit = await poll(created.structuredContent!.id as string);
+  const parentId = parentInit.id as string;
+
+  // 2. Freeze parent plan with 2 Holons + background_envelope + volume_effect
+  const parentPlan = await call("scene_plan", {
+    sceneId: parentId,
+    summary: "Open-world valley decomposed into shared terrain substrate, north village holon, and pine grove holon",
+    criteria: [
+      { id: "valley_layout", description: "Terrain, village, and pine grove match valley layout", severity: "blocker" },
+    ],
+    steps: [
+      "Build 120m valley terrain, 1300m horizon envelope, and valley fog volume",
+      "Extract and build north_village and pine_grove holons",
+      "Assemble verified holons and complete global review and export",
+    ],
+    visualThreshold: 80,
+    referenceAnchors: [
+      { id: "village_anchor", description: "North village cluster", targetBox: [0.05, 0.1, 0.95, 0.9] },
+      { id: "horizon_anchor", description: "Valley floor and horizon", targetBox: [0.02, 0.05, 0.98, 0.95] },
+    ],
+    graph: [
+      { id: "terrain", label: "Valley Terrain", kind: "object", parentId: null, blenderObjectNames: ["Valley_Terrain"], description: "Shared 120m heightfield terrain", sceneRole: "terrain" },
+      { id: "sky_dome", label: "Distant Alps Envelope", kind: "object", parentId: null, blenderObjectNames: ["Distant_Alps_Shell"], description: "1300m curved horizon shell", sceneRole: "background_envelope" },
+      { id: "valley_fog", label: "Valley Low Fog", kind: "object", parentId: null, blenderObjectNames: ["Valley_Fog_Volume"], description: "Meshless Principled Volume fog box", status: "effect_only", sceneRole: "volume_effect" },
+      { id: "north_group", label: "North Village Holon", kind: "group", parentId: null, blenderObjectNames: [], description: "Cottage and stone gate" },
+      { id: "grove_group", label: "Pine Grove Holon", kind: "group", parentId: null, blenderObjectNames: [], description: "1000-tree collection-instanced pine forest" },
+    ],
+    assets: [
+      { nodeId: "terrain", kind: "structure", reason: "Procedural heightfield" },
+      { nodeId: "sky_dome", kind: "structure", reason: "Procedural horizon dome" },
+      { nodeId: "valley_fog", kind: "structure", reason: "Procedural volume fog" },
+      { nodeId: "north_group", kind: "holon", reason: "Delegated to north_village holon subscene" },
+      { nodeId: "grove_group", kind: "holon", reason: "Delegated to pine_grove holon subscene" },
+    ],
+    holons: [
+      {
+        holonId: "north_village",
+        nodeId: "north_group",
+        summary: "Stone cottage with Cycles procedural noise shader, bevel modifier, and east road port",
+        worldBounds: { min: [-35, -25, -2], max: [-5, 25, 22] },
+        localOrigin: [-20, 0, 0],
+        groundMargin: 4,
+        ports: [
+          { id: "road_east", kind: "road", worldPosition: [-5, 0, 0], worldDirection: [1, 0, 0], tolerance: 0.5 },
+        ],
+        croppedReferences: [
+          { sourceReference: "reference", cropBox: [0.1, 0.2, 0.5, 0.7], label: "North village crop" },
+        ],
+      },
+      {
+        holonId: "pine_grove",
+        nodeId: "grove_group",
+        summary: "1000 instanced pine trees sharing one prototype mesh",
+        worldBounds: { min: [5, -25, -2], max: [35, 25, 22] },
+        localOrigin: [20, 0, 0],
+        groundMargin: 4,
+      },
+    ],
+    workflow: {
+      stages: [
+        { name: "geometry", criterionIds: ["valley_layout"], budget: 4 },
+        { name: "composition", criterionIds: ["valley_layout"], budget: 2 },
+        { name: "final", criterionIds: ["valley_layout"], budget: 2 },
+      ],
+    },
+  });
+  assert.equal(parentPlan.isError, undefined, JSON.stringify(parentPlan.content));
+  const parentGraphRev = await call("scene_plan_review", {
+    sceneId: parentId,
+    checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({
+      id,
+      passed: true,
+      evidence: "Verified open-world holarchy plan",
+    })),
+    referenceEvidence: [{ reference: "reference", observation: "Overview covers valley, village, and grove" }],
+  });
+  assert.equal(parentGraphRev.isError, undefined, JSON.stringify(parentGraphRev.content));
+
+  // 3. Stage 1: Build shared substrate (120m subdivided terrain + 1300m background_envelope dome + Principled Volume fog + sun + camera)
+  const subEdit = await call("scene_edit", {
+    sceneId: parentId,
+    code: `
+import math
+import bpy
+from mathutils import Vector
+
+scene = bpy.context.scene
+scene.render.resolution_x = 160
+scene.render.resolution_y = 120
+scene.cycles.samples = 8
+
+for obj in list(scene.objects):
+    bpy.data.objects.remove(obj, do_unlink=True)
+
+# 120m x 120m subdivided valley terrain with gentle Z slope
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=24, y_subdivisions=24, size=120.0, location=(0, 0, 0))
+terrain = bpy.context.active_object
+terrain.name = "Valley_Terrain"
+terrain["scene_node_id"] = "terrain"
+terrain["scene_role"] = "terrain"
+for v in terrain.data.vertices:
+    v.co.z = 0.015 * abs(v.co.y)
+terrain.data.update()
+
+# 1300m curved background_envelope shell (named without 'background'/'wall' to verify scene_role tag handling!)
+bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12, radius=650.0, location=(0, 0, 0))
+dome = bpy.context.active_object
+dome.name = "Distant_Alps_Shell"
+dome.scale = (1.0, 1.0, 0.35)
+dome["scene_node_id"] = "sky_dome"
+dome["scene_role"] = "background_envelope"
+
+# Volumetric fog cube (Principled Volume only, no surface shader -> exported as effects.fog, omitted from GLB meshes)
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 6.0))
+fog = bpy.context.active_object
+fog.name = "Valley_Fog_Volume"
+fog.scale = (90.0, 70.0, 12.0)
+fog["scene_node_id"] = "valley_fog"
+fog["scene_role"] = "volume_effect"
+fog_mat = bpy.data.materials.new("Fog_Volume_Mat")
+fog_mat.use_nodes = True
+nodes = fog_mat.node_tree.nodes
+links = fog_mat.node_tree.links
+nodes.clear()
+out = nodes.new("ShaderNodeOutputMaterial")
+vol = nodes.new("ShaderNodeVolumePrincipled")
+vol.inputs["Density"].default_value = 0.008
+links.new(vol.outputs["Volume"], out.inputs["Volume"])
+fog.data.materials.append(fog_mat)
+
+# Directional Sun
+sun_data = bpy.data.lights.new("Main_Sun", type="SUN")
+sun_data.energy = 3.0
+sun = bpy.data.objects.new("Main_Sun", sun_data)
+sun.rotation_euler = (math.radians(48), math.radians(15), math.radians(-30))
+scene.collection.objects.link(sun)
+
+# Overview Camera
+cam_data = bpy.data.cameras.new("Camera")
+cam_data.clip_end = 3000.0
+cam = bpy.data.objects.new("Camera", cam_data)
+cam.location = Vector((0.0, -78.0, 38.0))
+cam.rotation_euler = (Vector((0.0, 0.0, 4.0)) - cam.location).to_track_quat("-Z", "Y").to_euler()
+scene.collection.objects.link(cam)
+scene.camera = cam
+`,
+  });
+  assert.equal(subEdit.isError, undefined, JSON.stringify(subEdit.content));
+  const afterSub = await poll(parentId);
+  assert.equal(afterSub.iteration, 1);
+
+  // Review iteration 1 in geometry (still keep geometry open? No, let's keep geometry active or advance to composition? Wait: assemble works in BOTH geometry AND composition! Let's review iteration 1 with passed=true so parent advances to composition edit, OR review after assembling! Actually, scene_extract_substrate works as soon as parent.iteration >= 1—let's review iteration 1 with passed=true so parent enters composition edit cleanly!)
+  const subRev = await call("scene_review", {
+    sceneId: parentId,
+    iteration: 1,
+    inspectionId: afterSub.inspection.id,
+    criteria: [{ id: "valley_layout", passed: true, evidence: "Substrate terrain, horizon shell, and fog volume built" }],
+    referenceEvidence: [{ reference: "reference", observation: "Valley terrain base matches", matches: true }],
+    observations: [{
+      criterionId: "valley_layout",
+      nodeId: "terrain",
+      referenceView: "reference",
+      target: "Shared terrain substrate",
+      actual: "120m terrain built",
+      evidence: "Rendered",
+      sceneEvidence: "Valley_Terrain present",
+    }],
+    visualScore: 84,
+    regressions: [],
+    repairable: true,
+    nextAction: "Extract and build north_village and pine_grove holons",
+  });
+  assert.equal(subRev.isError, undefined, JSON.stringify(subRev.content));
+
+  // 4. Extract both child holon substrates
+  const extNorth = await call("scene_extract_substrate", { parentSceneId: parentId, holonId: "north_village" });
+  assert.equal(extNorth.isError, undefined, JSON.stringify(extNorth.content));
+  const childNorthId = extNorth.structuredContent!.id as string;
+
+  const extGrove = await call("scene_extract_substrate", { parentSceneId: parentId, holonId: "pine_grove" });
+  assert.equal(extGrove.isError, undefined, JSON.stringify(extGrove.content));
+  const childGroveId = extGrove.structuredContent!.id as string;
+
+  const northInit = await poll(childNorthId);
+  const groveInit = await poll(childGroveId);
+
+  // Verify north_village sliced terrain dimensions (~38m x 58m = [30 + 2*4, 50 + 2*4]) & cropped reference (64x60px)
+  const patchSummary = (northInit.summary.objects as any[]).find((o) => o.name === "Substrate_Reference_Patch");
+  assert.ok(patchSummary, "Child holon must contain sliced Substrate_Reference_Patch");
+  assert.ok(Math.abs(patchSummary.dimensions[0] - 38) < 1.5, `Expected sliced X ~38m, got ${patchSummary.dimensions[0]}`);
+  assert.ok(Math.abs(patchSummary.dimensions[1] - 58) < 1.5, `Expected sliced Y ~58m, got ${patchSummary.dimensions[1]}`);
+  assert.equal(northInit.summary.camera, "Holon_Main_Camera");
+  assert.match(northInit.reference.label, /64x60px/, "Cropped reference must keep native 64x60 pixel dimensions without upscaling");
+  assert.ok(!(northInit.summary.objects as any[]).some((o) => o.name === "Distant_Alps_Shell"), "background_envelope must be excluded from substrate patch");
+
+  // 5. Plan & review north_village child holon
+  const northPlan = await call("scene_plan", {
+    sceneId: childNorthId,
+    summary: "Stone cottage and east road port",
+    criteria: [{ id: "cottage_crit", description: "Cottage in bounds and port aligned", severity: "blocker" }],
+    steps: ["Build cottage and road port", "Verify local composition and materials"],
+    visualThreshold: 80,
+    referenceAnchors: [
+      { id: "cottage_box", description: "Cottage", targetBox: [0.1, 0.1, 0.9, 0.9] },
+      { id: "ground_box", description: "Ground patch", targetBox: [0.02, 0.05, 0.98, 0.95] },
+    ],
+    graph: [
+      { id: "cottage", label: "Stone Cottage", kind: "object", parentId: null, blenderObjectNames: ["Cottage_Main"], description: "Procedural stone cottage" },
+    ],
+    assets: [{ nodeId: "cottage", kind: "structure", reason: "Procedural cottage" }],
+    workflow: {
+      stages: [
+        { name: "geometry", criterionIds: ["cottage_crit"], budget: 3 },
+        { name: "composition", criterionIds: ["cottage_crit"], budget: 2 },
+        { name: "final", criterionIds: ["cottage_crit"], budget: 2 },
+      ],
+    },
+  });
+  assert.equal(northPlan.isError, undefined, JSON.stringify(northPlan.content));
+  await call("scene_plan_review", {
+    sceneId: childNorthId,
+    checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "Checked" })),
+    referenceEvidence: [{ reference: "reference", observation: "Checked crop" }],
+  });
+
+  // 6. Verify Substrate_Reference_Patch tamper protection rolls back tampering!
+  await call("scene_edit", {
+    sceneId: childNorthId,
+    code: `
+import bpy
+patch = bpy.data.objects["Substrate_Reference_Patch"]
+patch.location.z += 5.0
+`,
+  });
+  const tampered = await poll(childNorthId, "failed");
+  assert.match(tampered.job.error, /Substrate violation:.*Substrate_Reference_Patch/);
+  assert.equal(tampered.iteration, 0, "Tampered edit must roll back iteration cleanly");
+
+  // 7. Verify worldBounds violation blocks geometry review
+  await call("scene_edit", {
+    sceneId: childNorthId,
+    code: `
+import bpy
+bpy.ops.mesh.primitive_cube_add(size=6.0, location=(25.0, 0.0, 3.0))
+cottage = bpy.context.active_object
+cottage.name = "Cottage_Main"
+cottage["scene_node_id"] = "cottage"
+`,
+  });
+  const outOfBounds = await poll(childNorthId);
+  assert.equal(outOfBounds.inspection.summary.holonBoundsCheck.status, "failed");
+  assert.equal(outOfBounds.inspection.summary.holonPortChecks[0].status, "unmeasurable");
+
+  const oobReview = await call("scene_review", {
+    sceneId: childNorthId,
+    iteration: 1,
+    inspectionId: outOfBounds.inspection.id,
+    criteria: [{ id: "cottage_crit", passed: true, evidence: "Attempt pass despite bounds violation" }],
+    referenceEvidence: [{ reference: "reference", observation: "Visible", matches: true }],
+    observations: [{
+      criterionId: "cottage_crit",
+      nodeId: "cottage",
+      referenceView: "reference",
+      target: "In-bounds cottage",
+      actual: "Out of bounds",
+      evidence: "Render",
+      sceneEvidence: "holonBoundsCheck failed",
+    }],
+    visualScore: 90,
+    regressions: [],
+    repairable: true,
+    nextAction: "Move cottage to local (0,0,3) and add road_east port",
+  });
+  assert.equal(oobReview.isError, undefined);
+  assert.equal((oobReview.structuredContent as any).stage, "edit", "Out-of-bounds review must stay in geometry edit autonomously");
+  assert.equal((oobReview.structuredContent as any).workflowState.phase, "geometry");
+
+  // 8. Repair north_village with Cycles NoiseTexture node tree + Bevel modifier + aligned road_east port
+  await call("scene_edit", {
+    sceneId: childNorthId,
+    code: `
+import math
+import bpy
+from mathutils import Vector
+
+scene = bpy.context.scene
+scene.cycles.samples = 8
+cottage = bpy.data.objects["Cottage_Main"]
+cottage.location = (0.0, 0.0, 3.0)
+cottage.scale = (2.2, 2.2, 1.8)
+
+# Bevel modifier (must survive scene_assemble!)
+bevel = cottage.modifiers.new(name="StoneBevel", type="BEVEL")
+bevel.width = 0.12
+bevel.segments = 2
+
+# Cycles procedural material named "SharedNameMat" (pine_grove will ALSO create "SharedNameMat" to test collision-free prefixing!)
+mat = bpy.data.materials.new("SharedNameMat")
+mat.use_nodes = True
+nodes = mat.node_tree.nodes
+links = mat.node_tree.links
+bsdf = nodes.get("Principled BSDF")
+noise = nodes.new("ShaderNodeTexNoise")
+noise.inputs["Scale"].default_value = 12.0
+links.new(noise.outputs["Fac"], bsdf.inputs["Roughness"])
+cottage.data.materials.clear()
+cottage.data.materials.append(mat)
+
+# Port Empty at local (15, 0, 0) -> world (-20 + 15, 0, 0) = (-5, 0, 0), local +Y pointing along world +X (rot Z = -90 deg)
+port = bpy.data.objects.new("Port_Road_East", None)
+port.location = (15.0, 0.0, 0.0)
+port.rotation_euler = (0.0, 0.0, -math.pi / 2.0)
+port["scene_port_id"] = "road_east"
+scene.collection.objects.link(port)
+
+# Frame Holon_Main_Camera so Cottage_Main fills [0.1..0.9] cleanly
+cam = bpy.data.objects["Holon_Main_Camera"]
+cam.location = Vector((0.0, -18.0, 8.0))
+cam.rotation_euler = (Vector((0.0, 0.0, 3.0)) - cam.location).to_track_quat("-Z", "Y").to_euler()
+scene.camera = cam
+`,
+  });
+  const northFixed = await poll(childNorthId);
+  assert.equal(northFixed.inspection.summary.holonBoundsCheck.status, "passed");
+  assert.equal(northFixed.inspection.summary.holonPortChecks[0].status, "passed");
+
+  await call("scene_review", {
+    sceneId: childNorthId,
+    iteration: 2,
+    inspectionId: northFixed.inspection.id,
+    criteria: [{ id: "cottage_crit", passed: true, evidence: "In bounds and port aligned" }],
+    referenceEvidence: [{ reference: "reference", observation: "Matches crop", matches: true }],
+    observations: [{
+      criterionId: "cottage_crit",
+      nodeId: "cottage",
+      referenceView: "reference",
+      target: "Cottage in bounds",
+      actual: "Passed bounds & port",
+      evidence: "Render",
+      sceneEvidence: "holonBoundsCheck=passed, holonPortChecks=passed",
+    }],
+    visualScore: 88,
+    regressions: [],
+    repairable: false,
+    nextAction: "Advance to composition",
+  });
+
+  // Composition edit on childNorth -> auto-generates 5 local gray views and autonomously approves composition!
+  await call("scene_edit", { sceneId: childNorthId, code: "# keep local framing for composition check" });
+  const northComp = await poll(childNorthId);
+  assert.equal(northComp.reviewViews.length, 5, "Child composition must auto-generate 5 local gray views");
+
+  // Compute exact projected 2D box of Cottage_Main or use generous matching anchor? Wait: targetBox is [0.1, 0.1, 0.9, 0.9] and MAX_ANCHOR_ERROR is 0.08 -> renderBox within 0.04 of targetBox passes!
+  const northCompRev = await call("scene_review", {
+    sceneId: childNorthId,
+    iteration: 3,
+    inspectionId: northComp.inspection.id,
+    criteria: [{ id: "cottage_crit", passed: true, evidence: "Local 5-view composition verified" }],
+    referenceEvidence: [{ reference: "reference", observation: "Aligned", matches: true }],
+    referenceAlignment: [
+      { id: "cottage_box", renderBox: [0.12, 0.12, 0.88, 0.88], evidence: "Centered cottage" },
+      { id: "ground_box", renderBox: [0.03, 0.06, 0.97, 0.94], evidence: "Ground patch" },
+    ],
+    observations: [{
+      criterionId: "cottage_crit",
+      nodeId: "cottage",
+      referenceView: "reference",
+      target: "5-view verified",
+      actual: "5-view verified",
+      evidence: "review_views",
+      sceneEvidence: "5 views ready",
+    }],
+    visualScore: 90,
+    regressions: [],
+    repairable: false,
+    nextAction: "Advance to final",
+  });
+  assert.equal(northCompRev.isError, undefined, JSON.stringify(northCompRev.content));
+  assert.equal((northCompRev.structuredContent as any).workflowState.phase, "final", "Child holon must autonomously advance past composition without awaiting_review");
+  assert.equal((northCompRev.structuredContent as any).workflowState.compositionApproved, true);
+
+  // Final stage on childNorth -> completed!
+  await call("scene_edit", { sceneId: childNorthId, code: "# final child polish" });
+  const northFinal = await poll(childNorthId);
+  const northDone = await call("scene_review", {
+    sceneId: childNorthId,
+    iteration: 4,
+    inspectionId: northFinal.inspection.id,
+    criteria: [{ id: "cottage_crit", passed: true, evidence: "Final child holon verified" }],
+    referenceEvidence: [{ reference: "reference", observation: "Final match", matches: true }],
+    referenceAlignment: [
+      { id: "cottage_box", renderBox: [0.12, 0.12, 0.88, 0.88], evidence: "Centered" },
+      { id: "ground_box", renderBox: [0.03, 0.06, 0.97, 0.94], evidence: "Ground" },
+    ],
+    observations: [{
+      criterionId: "cottage_crit",
+      nodeId: "cottage",
+      referenceView: "reference",
+      target: "Completed cottage",
+      actual: "Completed",
+      evidence: "Render",
+      sceneEvidence: "Summary",
+    }],
+    visualScore: 92,
+    regressions: [],
+    repairable: false,
+    nextAction: "Ready for parent assembly",
+  });
+  assert.equal((northDone.structuredContent as any).stage, "completed");
+
+  // 9. Build pine_grove child holon with 1,000 Collection Instances sharing ONE prototype mesh!
+  assert.equal(groveInit.holonId, "pine_grove");
+  await call("scene_plan", {
+    sceneId: childGroveId,
+    summary: "1000-tree collection-instanced pine grove",
+    criteria: [{ id: "grove_crit", description: "1000 trees instanced within bounds", severity: "blocker" }],
+    steps: ["Scatter 1000 Collection Instances"],
+    visualThreshold: 80,
+    graph: [
+      { id: "pines", label: "Pine Scatter", kind: "object", parentId: null, blenderObjectNames: ["Pine_Inst_0000"], description: "1000 instanced pines", sceneRole: "scatter_layer" },
+    ],
+    assets: [{ nodeId: "pines", kind: "structure", reason: "Procedural Collection Instance scatter" }],
+    workflow: {
+      stages: [
+        { name: "geometry", criterionIds: ["grove_crit"], budget: 2 },
+        { name: "composition", criterionIds: ["grove_crit"], budget: 2 },
+        { name: "final", criterionIds: ["grove_crit"], budget: 2 },
+      ],
+    },
+  });
+  await call("scene_plan_review", {
+    sceneId: childGroveId,
+    checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "Checked" })),
+    referenceEvidence: [],
+  });
+
+  await call("scene_edit", {
+    sceneId: childGroveId,
+    code: `
+import math
+import bpy
+
+scene = bpy.context.scene
+scene.cycles.samples = 4
+
+# Unlinked prototype collection with 1 low-poly cone mesh and colliding material name "SharedNameMat"
+proto_col = bpy.data.collections.new("Pine_Prototype")
+bpy.ops.mesh.primitive_cone_add(vertices=6, radius1=0.45, depth=2.2, location=(0, 0, 1.1))
+proto = bpy.context.active_object
+proto.name = "Pine_Proto_Mesh"
+mat = bpy.data.materials.new("SharedNameMat")
+mat.use_nodes = True
+proto.data.materials.append(mat)
+for c in list(proto.users_collection):
+    c.objects.unlink(proto)
+proto_col.objects.link(proto)
+
+# Instantiate 1,000 EMPTY Collection Instances in a 25x40 grid inside [-13..13, -22..22]
+scatter_col = bpy.data.collections.new("Pine_Instances")
+scene.collection.children.link(scatter_col)
+idx = 0
+for gx in range(25):
+    for gy in range(40):
+        x = -12.0 + gx * 1.0
+        y = -20.0 + gy * 1.0
+        inst = bpy.data.objects.new(f"Pine_Inst_{idx:04d}", None)
+        inst.instance_type = "COLLECTION"
+        inst.instance_collection = proto_col
+        inst.location = (x, y, 0.3)
+        inst["scene_node_id"] = "pines"
+        scatter_col.objects.link(inst)
+        idx += 1
+`,
+  });
+  const groveGeom = await poll(childGroveId);
+  assert.equal(groveGeom.inspection.summary.holonBoundsCheck.status, "passed");
+
+  await call("scene_review", {
+    sceneId: childGroveId,
+    iteration: 1,
+    inspectionId: groveGeom.inspection.id,
+    criteria: [{ id: "grove_crit", passed: true, evidence: "1000 pine instances built inside bounds" }],
+    observations: [{
+      criterionId: "grove_crit",
+      nodeId: "pines",
+      target: "1000 instanced pines",
+      actual: "1000 instanced pines",
+      evidence: "Render",
+      sceneEvidence: "holonBoundsCheck=passed",
+    }],
+    visualScore: 89,
+    regressions: [],
+    repairable: false,
+    nextAction: "Advance to composition",
+  });
+
+  await call("scene_edit", { sceneId: childGroveId, code: "# verify grove local composition" });
+  const groveComp = await poll(childGroveId);
+  assert.equal(groveComp.reviewViews.length, 5);
+
+  await call("scene_review", {
+    sceneId: childGroveId,
+    iteration: 2,
+    inspectionId: groveComp.inspection.id,
+    criteria: [{ id: "grove_crit", passed: true, evidence: "1000 pine instances verified in 5 views" }],
+    observations: [{
+      criterionId: "grove_crit",
+      nodeId: "pines",
+      target: "1000 instanced pines",
+      actual: "1000 instanced pines",
+      evidence: "5-view check",
+      sceneEvidence: "holonBoundsCheck=passed",
+    }],
+    visualScore: 90,
+    regressions: [],
+    repairable: false,
+    nextAction: "Advance to final",
+  });
+  await call("scene_edit", { sceneId: childGroveId, code: "# finalize pine grove" });
+  const groveFinal = await poll(childGroveId);
+  const groveDone = await call("scene_review", {
+    sceneId: childGroveId,
+    iteration: 3,
+    inspectionId: groveFinal.inspection.id,
+    criteria: [{ id: "grove_crit", passed: true, evidence: "Completed 1000-tree grove" }],
+    observations: [{
+      criterionId: "grove_crit",
+      nodeId: "pines",
+      target: "1000 instanced pines",
+      actual: "Completed",
+      evidence: "Render",
+      sceneEvidence: "Summary",
+    }],
+    visualScore: 90,
+    regressions: [],
+    repairable: false,
+    nextAction: "Ready for parent assembly",
+  });
+  assert.equal((groveDone.structuredContent as any).stage, "completed");
+
+  // Check readySceneIds now points back to parentId!
+  const readyCheck = (await call("scene_get", { sceneId: parentId, images: "none" })).structuredContent as any;
+  assert.deepEqual(readyCheck.readySceneIds, [parentId]);
+
+  // 10. Stage 3: Assemble both verified holons into parent scene!
+  const assembledCall = await call("scene_assemble", {
+    sceneId: parentId,
+    items: [
+      { holonId: "north_village" },
+      { holonId: "pine_grove" },
+    ],
+  });
+  assert.equal(assembledCall.isError, undefined, JSON.stringify(assembledCall.content));
+  const assembledParent = await poll(parentId);
+  assert.equal(assembledParent.assembledHolons.length, 2);
+  assert.equal(assembledParent.summary.inventoryTruncated, true, "1000+ objects must paginate summary.objects");
+  assert.ok(assembledParent.summary.objectCount >= 1005);
+  assert.ok(assembledParent.summary.nodeBounds.north_group, "nodeBounds must aggregate north_group bounds");
+  assert.ok(assembledParent.summary.nodeBounds.grove_group, "nodeBounds must aggregate 1000 collection-instance bounds");
+
+  // Verify pagination & scopeNodeId via scene_get
+  const scopedNorth = (await call("scene_get", { sceneId: parentId, scopeNodeId: "north_group", images: "none" })).structuredContent as any;
+  assert.ok(scopedNorth.scopedSummary.objects.some((o: any) => o.name === "north_village_Cottage_Main"));
+  assert.ok(!scopedNorth.scopedSummary.objects.some((o: any) => o.name.startsWith("pine_grove_Pine_Inst_")));
+
+  const page2 = (await call("scene_get", { sceneId: parentId, objectOffset: 300, images: "none" })).structuredContent as any;
+  assert.equal(page2.scopedSummary.objectOffset, 300);
+  assert.equal(page2.scopedSummary.objects.length, 300);
+
+  // Inspect assembled parent .blend directly via BlenderClient to verify:
+  // - child cameras, suns, and Substrate_Reference_Patch were stripped
+  // - Cycles ShaderNodeTexNoise + BEVEL modifier survived intact on north_village_Cottage_Main
+  // - Both "SharedNameMat" materials survived as distinct prefixed materials without overwriting each other!
+  const parentBlendPath = join(root, ".canova/runs", parentId, "current.blend");
+  const blendAudit = await blender.execute(`
+bpy.ops.wm.open_mainfile(filepath=${JSON.stringify(parentBlendPath)})
+cottage = bpy.data.objects.get("north_village_Cottage_Main")
+has_noise = False
+if cottage and cottage.data.materials:
+    mat = cottage.data.materials[0]
+    has_noise = any(n.bl_idname == "ShaderNodeTexNoise" for n in mat.node_tree.nodes)
+has_bevel = bool(cottage and any(m.type == "BEVEL" for m in cottage.modifiers))
+has_substrate_patch = any(bool(o.get("scene_substrate_patch")) or "Substrate_Reference_Patch" in o.name for o in bpy.data.objects)
+cameras = [o.name for o in bpy.context.scene.objects if o.type == "CAMERA"]
+suns = [o.name for o in bpy.context.scene.objects if o.type == "LIGHT" and o.data.type == "SUN"]
+prefixed_mats = sorted(m.name for m in bpy.data.materials if "SharedNameMat" in m.name)
+result = {
+    "cottageWorldPos": [round(v, 2) for v in cottage.matrix_world.translation] if cottage else None,
+    "cottageNodeId": cottage.get("scene_node_id") if cottage else None,
+    "hasNoiseNode": has_noise,
+    "hasBevelModifier": has_bevel,
+    "hasSubstratePatch": has_substrate_patch,
+    "cameras": cameras,
+    "suns": suns,
+    "prefixedMats": prefixed_mats,
+}
+`);
+  assert.deepEqual(blendAudit.cottageWorldPos, [-20, 0, 3]);
+  assert.equal(blendAudit.cottageNodeId, "north_village::cottage");
+  assert.equal(blendAudit.hasNoiseNode, true, "Cycles procedural NoiseTexture node tree must survive scene_assemble");
+  assert.equal(blendAudit.hasBevelModifier, true, "Bevel modifier stack must survive scene_assemble");
+  assert.equal(blendAudit.hasSubstratePatch, false, "Substrate_Reference_Patch must never leak into parent scene");
+  assert.deepEqual(blendAudit.cameras, ["Camera"], "Child cameras must not pollute parent scene");
+  assert.deepEqual(blendAudit.suns, ["Main_Sun"], "Child sun lights must not duplicate parent sun");
+  assert.deepEqual(blendAudit.prefixedMats, ["north_village_SharedNameMat", "pine_grove_SharedNameMat"]);
+
+  // 11. Root composition review MUST still pause at awaiting_review and generate 5 unoccluded views (despite 1300m Distant_Alps_Shell!)
+  const parentCompRev = await call("scene_review", {
+    sceneId: parentId,
+    iteration: 2,
+    inspectionId: assembledParent.inspection.id,
+    criteria: [{ id: "valley_layout", passed: true, evidence: "Assembled village and 1000-tree grove match overview" }],
+    referenceEvidence: [{ reference: "reference", observation: "Complete valley layout", matches: true }],
+    referenceAlignment: [
+      { id: "village_anchor", renderBox: [0.06, 0.11, 0.94, 0.89], evidence: "Aligned" },
+      { id: "horizon_anchor", renderBox: [0.03, 0.06, 0.97, 0.94], evidence: "Aligned" },
+    ],
+    observations: [{
+      criterionId: "valley_layout",
+      nodeId: "terrain",
+      referenceView: "reference",
+      target: "Assembled open-world valley",
+      actual: "Assembled",
+      evidence: "Render",
+      sceneEvidence: "1000+ objects assembled",
+    }],
+    visualScore: 91,
+    regressions: [],
+    repairable: false,
+    nextAction: "Await user composition approval",
+  });
+  assert.equal(parentCompRev.isError, undefined, JSON.stringify(parentCompRev.content));
+  assert.equal((parentCompRev.structuredContent as any).stage, "awaiting_review", "Root scene composition must ALWAYS require explicit user approval");
+  const parentAwaiting = await poll(parentId);
+  assert.equal(parentAwaiting.reviewViews.length, 5);
+
+  // Verify review-top.png is NOT occluded by the 1300m Distant_Alps_Shell (has rich structural shading variance)
+  void origin;
+  const viewsCall = await call("scene_get", { sceneId: parentId, images: "review_views" });
+  assert.equal(viewsCall.isError, undefined, JSON.stringify(viewsCall.content));
+  const imgBlocks = viewsCall.content.filter((c): c is { type: "image"; data: string; mimeType: string } => c.type === "image");
+  assert.equal(imgBlocks.length, 5, "images=review_views must return all 5 structural views");
+  const topImgBlock = imgBlocks[3]!;
+  const decodedTop = PNG.sync.read(Buffer.from(topImgBlock.data, "base64"));
+  let minLuma = 255;
+  let maxLuma = 0;
+  for (let i = 0; i < decodedTop.data.length; i += 4) {
+    const luma = decodedTop.data[i]!;
+    if (luma < minLuma) minLuma = luma;
+    if (luma > maxLuma) maxLuma = luma;
+  }
+  assert.ok(maxLuma - minLuma > 25, `Expected unoccluded top view contrast > 25 despite 1300m shell, got ${maxLuma - minLuma}`);
+
+  // Approve root composition -> advance to final -> complete -> export!
+  const approved = await call("scene_review_decision", { sceneId: parentId, approved: true });
+  assert.equal(approved.isError, undefined, JSON.stringify(approved.content));
+  assert.equal((approved.structuredContent as any).workflowState.phase, "final");
+
+  await call("scene_edit", { sceneId: parentId, code: "# final global lighting pass" });
+  const parentFinal = await poll(parentId);
+  const parentCompleted = await call("scene_review", {
+    sceneId: parentId,
+    iteration: 3,
+    inspectionId: parentFinal.inspection.id,
+    criteria: [{ id: "valley_layout", passed: true, evidence: "Final open-world valley complete" }],
+    referenceEvidence: [{ reference: "reference", observation: "Final match", matches: true }],
+    referenceAlignment: [
+      { id: "village_anchor", renderBox: [0.06, 0.11, 0.94, 0.89], evidence: "Aligned" },
+      { id: "horizon_anchor", renderBox: [0.03, 0.06, 0.97, 0.94], evidence: "Aligned" },
+    ],
+    observations: [{
+      criterionId: "valley_layout",
+      nodeId: "terrain",
+      referenceView: "reference",
+      target: "Final open-world delivery",
+      actual: "Delivered",
+      evidence: "Render",
+      sceneEvidence: "All holons and fog active",
+    }],
+    visualScore: 93,
+    regressions: [],
+    repairable: false,
+    nextAction: "Export",
+  });
+  assert.equal((parentCompleted.structuredContent as any).stage, "completed");
+
+  // 12. Export assembled open-world scene & verify shared-mesh GLB instancing + effect_only volume export!
+  const expCall = await call("scene_export", { sceneId: parentId });
+  assert.equal(expCall.isError, undefined, JSON.stringify(expCall.content));
+  const exported = await poll(parentId);
+
+  const glbPath = join(root, ".canova/runs", parentId, "artifacts", "3", "final.glb");
+  const glbSummary = readGlbSummary(glbPath);
+  const pineNodesInGlb = glbSummary.nodes.filter((n) => n.extras?.scene_node_id === "pine_grove::pines" && n.mesh !== undefined);
+  const distinctPineMeshIndices = new Set(pineNodesInGlb.map((n) => n.mesh));
+  assert.equal(pineNodesInGlb.length, 1000, "All 1,000 Collection Instance pines must export as renderable glTF nodes");
+  assert.equal(distinctPineMeshIndices.size, 1, "All 1,000 pine glTF nodes must share ONE glTF mesh buffer");
+  assert.ok(glbSummary.meshCount <= 10, `Expected <= 10 total meshes in final.glb, got ${glbSummary.meshCount}`);
+
+  const graphJsonUrl = exported.artifacts.find((a: any) => a.name === "scene-graph.json").url;
+  const exportedGraph = await (await fetch(graphJsonUrl)).json() as { nodes: { id: string; status: string; gltfNodeIndices: number[] }[] };
+  assert.equal(exportedGraph.nodes.find((n) => n.id === "valley_fog")?.status, "effect_only", "Volume-only node must export as effect_only");
+  assert.equal(exportedGraph.nodes.find((n) => n.id === "north_group")?.status, "renderable");
+  assert.equal(exportedGraph.nodes.find((n) => n.id === "grove_group")?.status, "renderable");
+  assert.equal(exportedGraph.nodes.find((n) => n.id === "pine_grove::pines")?.gltfNodeIndices.length, 1000);
+
+  return {
+    parentId,
+    childNorthId,
+    childGroveId,
+    pineInstanceNodes: pineNodesInGlb.length,
+    sharedMeshCount: distinctPineMeshIndices.size,
+    totalGlbMeshes: glbSummary.meshCount,
+  };
+}

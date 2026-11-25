@@ -16,6 +16,7 @@ import { testBoundedRevisionGuard } from "./bounded-revision.integration.js";
 import { testGuardPerformance } from "./guard-performance.integration.js";
 import { testExperienceLibrary } from "./experience.integration.js";
 import { prepareSpatialTrial } from "./spatial.integration.js";
+import { testOpenWorldHolonPipeline } from "./open-world-holon.integration.js";
 
 await mkdir(".canova/runs", { recursive: true });
 const root = await mkdtemp(resolve(".canova/runs/blender-integration-"));
@@ -120,7 +121,7 @@ try {
   const denied = await fetch(`${origin}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   assert.equal(denied.status, 401);
   await client.connect(transport);
-  const tools = await client.listTools(); assert.equal(tools.tools.length, 25);
+  const tools = await client.listTools(); assert.equal(tools.tools.length, 27);
   const widget = await client.readResource({ uri: "ui://uni-blender-scene/viewer.html" });
   assert.ok("text" in widget.contents[0]! && widget.contents[0]!.text.includes("Blender scene"));
   const cameraInputs = await Promise.all([1, 2, 3, 4, 5].map(async attachmentNumber => {
@@ -916,9 +917,10 @@ bpy.context.scene.render.resolution_y = 64
   assert.ok(facingRow.summary.layoutOptimization.after.score > facingRow.summary.layoutOptimization.before.score);
   const boundedRevisionCases = await testBoundedRevisionGuard(new BlenderClient("127.0.0.1", blenderPort), root);
   const guardPerformance = await testGuardPerformance(new BlenderClient("127.0.0.1", blenderPort), root);
+  const openWorldHolon = await testOpenWorldHolonPipeline(call, poll, new BlenderClient("127.0.0.1", blenderPort), root, origin);
   const report = {
     status: "passed", tools: tools.tools.length, sceneId: id, relationSceneId: relationId, spatialScorerId: sharedSpatial.id,
-    reviewPreviewVerified: true, boundedRevisionCases, guardPerformance, experienceLibrary,
+    reviewPreviewVerified: true, boundedRevisionCases, guardPerformance, openWorldHolon, experienceLibrary,
     blenderVersion: rendered.summary.blenderVersion, renderBytes: referenceBytes.length, glbBytes: bytes.length,
     checks: ["HTTP MCP initialization/tools/resource", "bearer authorization", "create/plan/edit/render/review/export/view", "provider GLB provenance and import gate (local fixture, no paid API)", "geometry/material/lighting/approved-camera scope rollback", "stable Scene Graph GLB mapping", "five Blender composition views and explicit approval", "lightweight job polling", "named-object inspection", "stale review rejection", "artifact access boundary", "HTTPS single and multi-view host-file transfer", "all reference images in scene_get", "auxiliary asset chunks and access tokens", "five ordered references and paired cameras in one Blender scene", "continued scene reference input", "failed-edit checkpoint recovery"],
   };

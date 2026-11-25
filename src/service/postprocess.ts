@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
-import type { BlenderClient } from "./blender.js";
+import type { BlenderExecutor } from "./blender-pool.js";
 import { fileHash } from "./experience.js";
 
 export type LightingBake = { objectName: string; resolution: number; mode?: "appearance" | "lightmap"; samples?: number };
@@ -25,8 +25,8 @@ export function lightingBakeRequests(requests: LightingBake[]): LightingBake[] {
 }
 
 /** Call inside SceneStore's serialized Blender queue; this never edits the source checkpoint. */
-export async function prepareBake(blender: BlenderClient, source: string, sceneDirectory: string,
-  lightingBakes: LightingBake[], lightingEnabled = true): Promise<BakeResult> {
+export async function prepareBake(blender: BlenderExecutor, source: string, sceneDirectory: string,
+  lightingBakes: LightingBake[], lightingEnabled = true, sceneId?: string): Promise<BakeResult> {
   const template = readFileSync(new URL("../../runtime/blender/postprocess/bake.py", import.meta.url), "utf8");
   const pipelineHash = createHash("sha256").update(template).digest("hex");
   const info = { version: 1, sourceBlendSha256: fileHash(source), pipelineHash, lightingBakes, lightingEnabled };
@@ -51,7 +51,7 @@ export async function prepareBake(blender: BlenderClient, source: string, sceneD
       .replace("__LIGHTING_BAKES__", JSON.stringify(lightingBakes))
       .replace("__LIGHTING_ENABLED__", lightingEnabled ? "True" : "False")
       .replace("__BAKE_INFO_JSON__", JSON.stringify(JSON.stringify({ ...info, id })));
-    await blender.execute(code);
+    await blender.execute(code, sceneId);
     metadata = read();
     if (!metadata) throw new Error("Baking did not produce a complete scene copy and lightmap report.");
   }

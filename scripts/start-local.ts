@@ -12,6 +12,8 @@ const plugin = fileURLToPath(new URL("../", import.meta.url));
 const runs = resolve(process.env.RUNS_ROOT ?? join(plugin, ".canova/runs"));
 const logs = join(runs, ".service");
 const port = Number(process.env.PORT ?? 4312), bridgePort = Number(process.env.BLENDER_MCP_PORT ?? 9877);
+const workerCount = Math.max(1, Math.min(8, Number(process.env.BLENDER_WORKER_COUNT ?? 2)));
+const workerPorts = Array.from({ length: workerCount }, (_, index) => bridgePort + index);
 const origin = `http://127.0.0.1:${port}`;
 const started: { pid: number; file: string }[] = [];
 const pause = () => new Promise((done) => setTimeout(done, 200));
@@ -32,8 +34,9 @@ async function ensureProcess(name: string, command: string, args: string[], list
   const child = spawn(command, args, {
     cwd: plugin, detached: true, stdio: ["ignore", output, output],
     env: { ...process.env, HOST: "127.0.0.1", PORT: String(port),
-      PUBLIC_BASE_URL: origin, BLENDER_MCP_HOST: "127.0.0.1", BLENDER_MCP_PORT: String(bridgePort), RUNS_ROOT: runs,
-      LOCAL_REFERENCE_ROOTS: process.env.LOCAL_REFERENCE_ROOTS ?? runs, MCP_API_KEY: "" },
+      PUBLIC_BASE_URL: origin, BLENDER_MCP_HOST: "127.0.0.1", BLENDER_MCP_PORT: String(bridgePort),
+      BLENDER_WORKER_COUNT: String(workerCount), BLENDER_MCP_PORTS: workerPorts.join(","),
+      RUNS_ROOT: runs, LOCAL_REFERENCE_ROOTS: process.env.LOCAL_REFERENCE_ROOTS ?? runs, MCP_API_KEY: "" },
   });
   closeSync(output);
   await once(child, "spawn");
@@ -54,8 +57,12 @@ try {
   if (!existsSync(join(plugin, "dist/widget.html"))) throw new Error("Build the viewer first: npm run build (in the plugin checkout).");
   mkdirSync(logs, { recursive: true });
   const bridge = join(plugin, "runtime/blender/bridge.py");
-  await ensureProcess("blender", process.env.BLENDER_BIN ?? (process.platform === "darwin" ? "/Applications/Blender.app/Contents/MacOS/Blender" : "blender"),
-    ["--background", "--factory-startup", "--python", bridge, "--", "--port", String(bridgePort)], bridgePort);
+  const blenderBin = process.env.BLENDER_BIN ?? (process.platform === "darwin" ? "/Applications/Blender.app/Contents/MacOS/Blender" : "blender");
+  for (const [index, wPort] of workerPorts.entries()) {
+    const procName = index === 0 ? "blender" : `blender-${index + 1}`;
+    await ensureProcess(procName, blenderBin,
+      ["--background", "--factory-startup", "--python", bridge, "--", "--port", String(wPort)], wPort);
+  }
   await ensureProcess("mcp", process.execPath,
     ["--env-file-if-exists=.env", "--import", "tsx", join(plugin, "src/service/server.ts")], port);
   const health = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(10000) });
