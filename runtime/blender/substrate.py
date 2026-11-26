@@ -74,6 +74,42 @@ for obj in parent_scene.objects:
         }
         break
 
+paired_cam_spec = request.get("pairedCamera")
+paired_cam_info = None
+if paired_cam_spec:
+    src_cam = parent_scene.camera if paired_cam_spec == "__ACTIVE_CAMERA__" else parent_scene.objects.get(paired_cam_spec)
+    if src_cam is None or src_cam.type != "CAMERA":
+        raise RuntimeError(f"Parent scene is missing paired camera {paired_cam_spec}. Create it in the parent substrate first.")
+    ev_cam = src_cam.evaluated_get(depsgraph)
+    cd = ev_cam.data
+    paired_res_x, paired_res_y = int(parent_scene.render.resolution_x), int(parent_scene.render.resolution_y)
+    paired_img_path = request.get("pairedReferenceImagePath")
+    if paired_img_path:
+        p_img = bpy.data.images.load(paired_img_path, check_existing=False)
+        try:
+            iw, ih = int(p_img.size[0]), int(p_img.size[1])
+            if iw > 0 and ih > 0:
+                scale = min(1.0, 1024.0 / max(iw, ih))
+                paired_res_x = max(4, round(iw * scale))
+                paired_res_y = max(4, round(ih * scale))
+        finally:
+            bpy.data.images.remove(p_img)
+    paired_cam_info = {
+        "worldLocation": list(ev_cam.matrix_world.to_translation()),
+        "worldRotation": list(ev_cam.matrix_world.to_euler("XYZ")),
+        "type": cd.type,
+        "lens": float(cd.lens),
+        "orthoScale": float(cd.ortho_scale),
+        "sensorWidth": float(cd.sensor_width),
+        "sensorHeight": float(cd.sensor_height),
+        "sensorFit": cd.sensor_fit,
+        "shiftX": float(cd.shift_x),
+        "shiftY": float(cd.shift_y),
+        "clipStart": float(cd.clip_start),
+        "clipEnd": float(cd.clip_end),
+        "resolution": [paired_res_x, paired_res_y],
+    }
+
 excluded_node_ids = set(request.get("holonNodeIds", []))
 bounds_min = [float(v) for v in request["worldBounds"]["min"]]
 bounds_max = [float(v) for v in request["worldBounds"]["max"]]
@@ -138,10 +174,13 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
 scene.render.engine = "CYCLES"
 scene.cycles.samples = 32
-res_x, res_y = request.get("resolution", [512, 512])
+res_x, res_y = paired_cam_info["resolution"] if paired_cam_info else request.get("resolution", [512, 512])
 scene.render.resolution_x = int(res_x)
 scene.render.resolution_y = int(res_y)
 scene.render.resolution_percentage = 100
+scene.render.pixel_aspect_x = 1.0
+scene.render.pixel_aspect_y = 1.0
+scene.render.use_border = False
 
 patch_mesh = bpy.data.meshes.new("Substrate_Reference_Patch")
 bm.to_mesh(patch_mesh)
@@ -170,18 +209,37 @@ center = (local_min + local_max) * 0.5
 span_xy = max(local_max.x - local_min.x, local_max.y - local_min.y, 1.0)
 span_z = max(local_max.z - local_min.z, 1.0)
 cam_data = bpy.data.cameras.new("Holon_Main_Camera")
-cam_data.lens = 35.0
-cam_data.sensor_width = 36.0
-half_fov = math.atan(0.5 * cam_data.sensor_width / cam_data.lens)
-# Frame the assigned holon bounds to occupy ~72% (60%-85%) of the viewport width.
-distance = max(2.0, (span_xy * 0.5 / 0.72) / math.tan(half_fov) + max(span_xy, span_z) * 0.35)
-cam_data.clip_start = 0.05
-cam_data.clip_end = max(1000.0, distance * 12.0)
 cam_obj = bpy.data.objects.new("Holon_Main_Camera", cam_data)
+cam_obj.rotation_mode = "XYZ"
 scene.collection.objects.link(cam_obj)
-view_dir = Vector((0.65, -0.85, 0.55)).normalized()
-cam_obj.location = center + view_dir * distance
-cam_obj.rotation_euler = (center - cam_obj.location).to_track_quat("-Z", "Y").to_euler()
+if paired_cam_info is not None:
+    cam_data.type = paired_cam_info["type"]
+    cam_data.lens = paired_cam_info["lens"]
+    cam_data.ortho_scale = paired_cam_info["orthoScale"]
+    cam_data.sensor_width = paired_cam_info["sensorWidth"]
+    cam_data.sensor_height = paired_cam_info["sensorHeight"]
+    cam_data.sensor_fit = paired_cam_info["sensorFit"]
+    cam_data.shift_x = paired_cam_info["shiftX"]
+    cam_data.shift_y = paired_cam_info["shiftY"]
+    cam_data.clip_start = paired_cam_info["clipStart"]
+    cam_data.clip_end = paired_cam_info["clipEnd"]
+    cam_obj.location = Vector(paired_cam_info["worldLocation"]) - local_origin
+    cam_obj.rotation_euler = paired_cam_info["worldRotation"]
+    cam_obj["scene_locked_paired_camera"] = True
+    cam_obj.lock_location = (True, True, True)
+    cam_obj.lock_rotation = (True, True, True)
+    cam_obj.lock_scale = (True, True, True)
+else:
+    cam_data.lens = 35.0
+    cam_data.sensor_width = 36.0
+    half_fov = math.atan(0.5 * cam_data.sensor_width / cam_data.lens)
+    # Frame the assigned holon bounds to occupy ~72% (60%-85%) of the viewport width.
+    distance = max(2.0, (span_xy * 0.5 / 0.72) / math.tan(half_fov) + max(span_xy, span_z) * 0.35)
+    cam_data.clip_start = 0.05
+    cam_data.clip_end = max(1000.0, distance * 12.0)
+    view_dir = Vector((0.65, -0.85, 0.55)).normalized()
+    cam_obj.location = center + view_dir * distance
+    cam_obj.rotation_euler = (center - cam_obj.location).to_track_quat("-Z", "Y").to_euler()
 scene.camera = cam_obj
 
 sun_data = bpy.data.lights.new("Holon_Sun_Reference", "SUN")

@@ -1,9 +1,11 @@
+import math
 from array import array
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import bpy
 from bpy_extras.object_utils import world_to_camera_view
+from mathutils import Vector
 
 
 def _image_size(path):
@@ -12,6 +14,22 @@ def _image_size(path):
         return tuple(image.size)
     finally:
         bpy.data.images.remove(image)
+
+
+def _save_aligned_reference_png(src_path, dst_path, width, height):
+    out = Path(dst_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    src = bpy.data.images.load(src_path, check_existing=False)
+    copy_img = src.copy()
+    try:
+        if copy_img.size[0] != width or copy_img.size[1] != height:
+            copy_img.scale(width, height)
+        copy_img.filepath_raw = str(out)
+        copy_img.file_format = "PNG"
+        copy_img.save()
+    finally:
+        bpy.data.images.remove(copy_img)
+        bpy.data.images.remove(src)
 
 
 def _belongs(obj, node_ids, graph):
@@ -25,6 +43,44 @@ def _belongs(obj, node_ids, graph):
             return False
         obj = obj.parent
     return False
+
+
+def _matches_object_filter(obj, target_name):
+    if not target_name:
+        return True
+    cur = obj
+    while cur is not None:
+        if cur.name == target_name:
+            return True
+        cur = cur.parent
+    return False
+
+
+def _subtree_root_for_node(obj, node_ids, graph):
+    top = obj
+    cur = obj.parent
+    while cur is not None and _belongs(cur, node_ids, graph):
+        top = cur
+        cur = cur.parent
+    return top
+
+
+def _world_mesh_bounds(root_obj, depsgraph):
+    candidates = [root_obj] + list(root_obj.children_recursive)
+    xs, ys, zs = [], [], []
+    for item in candidates:
+        if item.hide_render or item.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
+            continue
+        ev = item.evaluated_get(depsgraph)
+        mw = ev.matrix_world
+        for corner in ev.bound_box:
+            w = mw @ Vector(corner)
+            xs.append(w.x)
+            ys.append(w.y)
+            zs.append(w.z)
+    if not xs:
+        return None
+    return (min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs))
 
 
 def _volume_only(obj):
@@ -89,10 +145,43 @@ def _mask_pixels(scene, path):
         bpy.data.images.remove(image)
 
 
+def _scan_object_boxes(width, height, pixels):
+    boxes = {}
+    row_stride = width * 4
+    for img_row in range(height):
+        top_row = height - 1 - img_row
+        base = img_row * row_stride
+        for col in range(width):
+            idx = base + col * 4
+            if pixels[idx + 3] < 0.5:
+                continue
+            r = round(pixels[idx] * 15)
+            g = round(pixels[idx + 1] * 15)
+            b = round(pixels[idx + 2] * 15)
+            code = r * 256 + g * 16 + b
+            if code >= 4095 or code <= 0:
+                continue
+            cur = boxes.get(code)
+            if cur is None:
+                boxes[code] = [col, top_row, col, top_row]
+            else:
+                if col < cur[0]:
+                    cur[0] = col
+                if top_row < cur[1]:
+                    cur[1] = top_row
+                if col > cur[2]:
+                    cur[2] = col
+                if top_row > cur[3]:
+                    cur[3] = top_row
+    return boxes
+
+
 def _measure_view(scene, camera, checks, palette, graph, path):
     width, height, pixels = _mask_pixels(scene, path)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     evaluated_camera = camera.evaluated_get(depsgraph)
+    has_box_checks = any(check["kind"] == "box" for check in checks)
+    object_boxes = _scan_object_boxes(width, height, pixels) if has_box_checks else {}
 
     def owner(column, row):
         offset = ((height - 1 - row) * width + column) * 4
@@ -105,19 +194,76 @@ def _measure_view(scene, camera, checks, palette, graph, path):
         node_ids = {check["nodeId"]}
         allowed = {obj.name for obj in palette.values() if _belongs(obj, node_ids, graph)}
         entry = {"id": check["id"], "camera": camera.name, "samples": []}
+        if check["kind"] == "box":
+            target_obj_name = check.get("objectName")
+            min_c, min_r, max_c, max_r = width, height, -1, -1
+            contributing = []
+            for code, bbox in object_boxes.items():
+                obj = palette.get(code)
+                if obj is None or obj.name not in allowed or not _matches_object_filter(obj, target_obj_name):
+                    continue
+                contributing.append(obj.name)
+                if bbox[0] < min_c:
+                    min_c = bbox[0]
+                if bbox[1] < min_r:
+                    min_r = bbox[1]
+                if bbox[2] > max_c:
+                    max_c = bbox[2]
+                if bbox[3] > max_r:
+                    max_r = bbox[3]
+            if max_c < min_c or max_r < min_r:
+                entry["reason"] = "No visible pixels for the mapped node/object in this camera view."
+            else:
+                entry["actualBox"] = [
+                    min_c / width,
+                    min_r / height,
+                    (max_c + 1) / width,
+                    (max_r + 1) / height,
+                ]
+                entry["objectNames"] = sorted(set(contributing))
+            yield entry
+            continue
+
         if check["kind"] == "point":
             markers = [obj for obj in bpy.context.view_layer.objects if obj.type == "EMPTY"
                        and obj.get("scene_landmark_id") == check["landmarkId"] and _belongs(obj, node_ids, graph)]
             if len(markers) != 1:
                 yield {**entry, "reason": "Expected one mapped Blender Empty with the frozen scene_landmark_id."}
                 continue
-            location = markers[0].evaluated_get(depsgraph).matrix_world.translation
+            marker = markers[0]
+            if marker.parent is None or not _belongs(marker.parent, node_ids, graph):
+                yield {**entry, "samples": [None], "reason": "Landmark Empty must be parented to a mapped object in the target node."}
+                continue
+            instance_root = _subtree_root_for_node(marker.parent, node_ids, graph)
+            parent_bounds = _world_mesh_bounds(marker.parent, depsgraph) or _world_mesh_bounds(instance_root, depsgraph)
+            if parent_bounds is None:
+                yield {**entry, "samples": [None], "reason": "Landmark Empty parent hierarchy has no visible renderable mesh."}
+                continue
+            location = marker.evaluated_get(depsgraph).matrix_world.translation
+            bmin, bmax = parent_bounds
+            diag = math.sqrt((bmax[0] - bmin[0]) ** 2 + (bmax[1] - bmin[1]) ** 2 + (bmax[2] - bmin[2]) ** 2)
+            margin = min(1.0, max(0.25, 0.08 * diag))
+            if (
+                location.x < bmin[0] - margin or location.x > bmax[0] + margin or
+                location.y < bmin[1] - margin or location.y > bmax[1] + margin or
+                location.z < bmin[2] - margin or location.z > bmax[2] + margin
+            ):
+                yield {**entry, "samples": [None], "reason": "Landmark Empty lies outside its parent mesh bounds."}
+                continue
             x, bottom_y, depth = world_to_camera_view(scene, evaluated_camera, location)
             y = 1 - bottom_y
             if 0 <= x < 1 and 0 <= y < 1 and camera.data.clip_start <= depth <= camera.data.clip_end:
-                obj = owner(int(x * width), int(y * height))
-                if obj and obj.name in allowed:
-                    entry["samples"] = [{"point": [x, y], "objectName": obj.name}]
+                px, py = int(x * width), int(y * height)
+                hit_obj = None
+                for dx, dy in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)):
+                    nx, ny = px + dx, py + dy
+                    if 0 <= nx < width and 0 <= ny < height:
+                        cand = owner(nx, ny)
+                        if cand and cand.name in allowed and _subtree_root_for_node(cand, node_ids, graph) == instance_root:
+                            hit_obj = cand
+                            break
+                if hit_obj is not None:
+                    entry["samples"] = [{"point": [x, y], "objectName": hit_obj.name}]
             if not entry["samples"]:
                 entry.update(samples=[None], reason="Landmark is outside the frame or its mapped surface is not visible at the projected point.")
         else:
@@ -161,6 +307,8 @@ def capture(request):
                     width, height = _image_size(view["render"])
                     if abs(width * reference_height - height * reference_width) > max(reference_width, reference_height):
                         raise ValueError("The paired render and reference have different aspect ratios.")
+                    if view.get("alignedReferencePng") and not Path(view["alignedReferencePng"]).exists():
+                        _save_aligned_reference_png(view["image"], view["alignedReferencePng"], width, height)
                     scene.camera = camera
                     scene.render.pixel_aspect_x = scene.render.pixel_aspect_y = 1
                     scene.render.resolution_percentage = 100

@@ -40,15 +40,18 @@ Python reward selection, bounded `scene_optimize` search and the spatial
 specialization of library learning; this Skill retains all scene workflow and
 approval responsibilities.
 
-For large-scale or open-world scenes (horizontal span > 120 m, 3+ spatially
-separated clusters such as village/bridge/harbor/mountain valley, or > 200
-scattered instances), read [open-world holarchy](references/open-world-holarchy.md)
-before planning. Build the shared terrain/road/water substrate first, extract
-bounded child holon scenes via `scene_extract_substrate`, iterate ready child
-scenes in `Generator ↔ Critic` waves, and assemble verified child collections
-back into the parent scene with `scene_assemble` before the mandatory root
-composition user approval. Use `sceneRole: "background_envelope"` on distant
-sky/mountain shells so five-view exterior cameras are never occluded,
+For large-scale, open-world, or multi-zone close-up scenes (horizontal span >
+120 m, 3+ spatially separated clusters, 3+ reference views with distinct local
+close-up zones, or > 200 scattered instances), read
+[open-world holarchy](references/open-world-holarchy.md) before planning. Build
+the shared terrain/road/water substrate and all paired `Reference Camera 1..N`
+poses first, extract bounded child holon scenes via `scene_extract_substrate`
+(using `pairedReference` for camera-zone holons so `Holon_Main_Camera` locks
+1:1 to the parent's paired camera), iterate ready child scenes in
+`Generator ↔ Critic` waves with `kind: "box"` mask checks, and assemble verified
+child collections back into the parent scene with `scene_assemble` before the
+mandatory root composition user approval. Use `sceneRole: "background_envelope"`
+on distant sky/mountain shells so five-view exterior cameras are never occluded,
 `sceneRole: "volume_effect"` (`status: "effect_only"`) on meshless fog/shaft
 volumes, and `Collection Instance` (`instance_type = "COLLECTION"`) for dense
 vegetation or rock scatter.
@@ -156,10 +159,14 @@ evidence through the service or report that it is not ready.
    targets from the original image, including when creating a scene from a
    previous checkpoint. Camera distance and subject size in the frame are
    separate targets. Change a target only if the user requests that visible
-   departure, and record the departure in the plan. For reconstruction
-   with identifiable landmarks or silhouette edges, follow
-   [reference checks](references/reference-checks.md) to annotate and bind them
-   to the paired cameras and Scene Graph before freezing `referenceChecks`.
+   departure, and record the departure in the plan.    For reconstruction
+   with identifiable subjects, bounding boxes, landmarks or silhouette edges, follow
+   [reference checks](references/reference-checks.md) to bind `kind: "box"` mask
+   checks (preferred across primary and auxiliary views), parent-locked `point`
+   landmarks, and `edge` checks to the paired cameras and Scene Graph before
+   freezing `referenceChecks`. Never unparent or raycast-snap `Empty` landmarks
+   to arbitrary surfaces—move and scale the actual 3D geometry so its rendered
+   mask aligns with the reference.
    When auxiliary views are supplied, include observable spatial criteria for
    their shared objects and planes. Verify these using object transforms and the orbitable
    scene as well as the primary render. Verify GLB loading

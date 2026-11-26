@@ -754,3 +754,526 @@ result = {
     totalGlbMeshes: glbSummary.meshCount,
   };
 }
+
+function makeSolidReferencePng(width: number, height: number, rgb: [number, number, number]): Buffer {
+  const png = new PNG({ width, height });
+  for (let i = 0; i < width * height * 4; i += 4) {
+    png.data[i] = rgb[0];
+    png.data[i + 1] = rgb[1];
+    png.data[i + 2] = rgb[2];
+    png.data[i + 3] = 255;
+  }
+  return PNG.sync.write(png);
+}
+
+export async function testCameraZoneHolonAndMaskBoxAlignment(
+  call: CallFn,
+  poll: PollFn,
+  root: string,
+): Promise<Record<string, unknown>> {
+  const ref1Path = join(root, "cz-main-corridor.png");
+  const ref2Path = join(root, "cz-diner-corner.png");
+  await writeFile(ref1Path, makeSolidReferencePng(160, 120, [20, 220, 240]));
+  await writeFile(ref2Path, makeSolidReferencePng(160, 120, [230, 20, 190]));
+
+  // 1. Create 2-view parent scene (main corridor + local diner corner close-up)
+  const created = await call("scene_create", {
+    prompt: "Cyberpunk corridor with main tower and corner diner close-up",
+    references: [
+      { local_path: ref1Path, file_id: "cz-ref-1", label: "Main corridor" },
+      { local_path: ref2Path, file_id: "cz-ref-2", label: "Diner corner" },
+    ],
+  });
+  assert.equal(created.isError, undefined, JSON.stringify(created.content));
+  const parentInit = await poll(created.structuredContent!.id as string);
+  const parentId = parentInit.id as string;
+
+  // 2. Plan parent scene with Camera-Zone Holon (pairedReference: "reference-2") + point & box referenceChecks
+  const parentPlan = await call("scene_plan", {
+    sceneId: parentId,
+    summary: "Main tower on Camera 1 and Camera-Zone Holon diner_corner locked to Camera 2",
+    criteria: [
+      { id: "cyber_layout", description: "Main tower and diner stall align across paired cameras", severity: "blocker" },
+    ],
+    steps: [
+      "Build street substrate, main tower, and Reference Camera 1 & 2",
+      "Extract diner_corner holon locked to reference-2 and align mask boxes",
+      "Assemble diner_corner and verify parent Camera 1 & Camera 2 checks",
+    ],
+    visualThreshold: 80,
+    referenceAnchors: [
+      { id: "tower_anchor", description: "Main tower silhouette", targetBox: [0.35, 0.30, 0.65, 0.70] },
+      { id: "street_anchor", description: "Street corridor floor", targetBox: [0.05, 0.50, 0.95, 0.95] },
+    ],
+    referenceChecks: [
+      {
+        id: "tower_center_pt",
+        kind: "point",
+        reference: "reference",
+        nodeId: "main_tower",
+        landmarkId: "tower_peak",
+        target: [0.5, 0.5],
+        tolerance: 0.06,
+      },
+      {
+        id: "diner_stall_box",
+        kind: "box",
+        reference: "reference-2",
+        nodeId: "diner_group",
+        targetBox: [0.35, 0.30, 0.65, 0.70],
+        tolerance: 0.05,
+      },
+    ],
+    graph: [
+      { id: "street", label: "Street Slab", kind: "object", parentId: null, blenderObjectNames: ["Street_Slab"], description: "Shared street ground", sceneRole: "terrain" },
+      { id: "main_tower", label: "Main Tower", kind: "object", parentId: null, blenderObjectNames: ["Main_Tower"], description: "Primary corridor tower" },
+      { id: "diner_group", label: "Diner Group", kind: "group", parentId: null, blenderObjectNames: [], description: "Corner diner close-up holon" },
+    ],
+    holons: [
+      {
+        holonId: "diner_corner",
+        nodeId: "diner_group",
+        summary: "Diner Corner Camera-Zone locked to Reference Camera 2",
+        worldBounds: { min: [14, -6, 0], max: [26, 6, 8] },
+        localOrigin: [20, 0, 0],
+        pairedReference: "reference-2",
+        groundMargin: 2.0,
+      },
+    ],
+    assets: [
+      { nodeId: "street", kind: "structure", reason: "Procedural street slab" },
+      { nodeId: "main_tower", kind: "structure", reason: "Procedural main tower" },
+      { nodeId: "diner_group", kind: "holon", reason: "Camera-zone holon diner stall" },
+    ],
+    workflow: {
+      stages: [
+        { name: "geometry", criterionIds: ["cyber_layout"], budget: 3 },
+        { name: "composition", criterionIds: ["cyber_layout"], budget: 4 },
+        { name: "final", criterionIds: ["cyber_layout"], budget: 2 },
+      ],
+    },
+  });
+  assert.equal(parentPlan.isError, undefined, JSON.stringify(parentPlan.content));
+  const parentPlanRev = await call("scene_plan_review", {
+    sceneId: parentId,
+    checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "Checked" })),
+    referenceEvidence: [
+      { reference: "reference", observation: "Main tower centered in corridor" },
+      { reference: "reference-2", observation: "Diner stall centered in [0.35, 0.30, 0.65, 0.70]" },
+    ],
+  });
+  assert.equal(parentPlanRev.isError, undefined, JSON.stringify(parentPlanRev.content));
+
+  // 3. Build parent substrate + paired cameras + deliberately UNPARENTED landmark Empty (simulating raycast Empty gaming!)
+  await call("scene_edit", {
+    sceneId: parentId,
+    code: `
+import math
+import bpy
+
+scene = bpy.context.scene
+scene.render.resolution_x = 160
+scene.render.resolution_y = 120
+scene.cycles.samples = 4
+
+for obj in list(bpy.data.objects):
+    bpy.data.objects.remove(obj, do_unlink=True)
+
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(10.0, 0.0, -0.1))
+street = bpy.context.active_object
+street.name = "Street_Slab"
+street.scale = (60.0, 20.0, 0.2)
+street["scene_node_id"] = "street"
+
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 2.0))
+tower = bpy.context.active_object
+tower.name = "Main_Tower"
+tower.scale = (2.12, 0.40, 2.12)
+tower["scene_node_id"] = "main_tower"
+
+# Anti-cheat test: unparented Empty with scene_node_id="main_tower" placed right on target [0.5, 0.5] front surface!
+cheat = bpy.data.objects.new("Cheat_Peak", None)
+cheat.location = (0.0, -0.20, 2.0)
+cheat["scene_node_id"] = "main_tower"
+cheat["scene_landmark_id"] = "tower_peak"
+scene.collection.objects.link(cheat)
+
+cam1_data = bpy.data.cameras.new("Reference Camera 1")
+cam1_data.lens = 50.0
+cam1_data.sensor_width = 36.0
+cam1 = bpy.data.objects.new("Reference Camera 1", cam1_data)
+cam1.location = (0.0, -10.0, 2.0)
+cam1.rotation_euler = (math.pi / 2.0, 0.0, 0.0)
+scene.collection.objects.link(cam1)
+
+cam2_data = bpy.data.cameras.new("Reference Camera 2")
+cam2_data.lens = 50.0
+cam2_data.sensor_width = 36.0
+cam2 = bpy.data.objects.new("Reference Camera 2", cam2_data)
+cam2.location = (20.0, -10.0, 2.0)
+cam2.rotation_euler = (math.pi / 2.0, 0.0, 0.0)
+scene.collection.objects.link(cam2)
+
+scene.camera = cam1
+
+sun_data = bpy.data.lights.new("Cyber_Sun", type="SUN")
+sun_data.energy = 2.5
+sun = bpy.data.objects.new("Cyber_Sun", sun_data)
+sun.location = (5.0, -8.0, 12.0)
+scene.collection.objects.link(sun)
+`,
+  });
+  const parentSub = await poll(parentId);
+  const parentSubRev = await call("scene_review", {
+    sceneId: parentId,
+    iteration: 1,
+    inspectionId: parentSub.inspection.id,
+    criteria: [{ id: "cyber_layout", passed: true, evidence: "Substrate street, main tower, and paired cameras built" }],
+    referenceEvidence: [
+      { reference: "reference", observation: "Main tower centered", matches: true },
+      { reference: "reference-2", observation: "Diner corner substrate ready", matches: true },
+    ],
+    observations: [{
+      criterionId: "cyber_layout",
+      nodeId: "street",
+      referenceView: "reference",
+      target: "Street substrate and paired cameras",
+      actual: "Built",
+      evidence: "Render",
+      sceneEvidence: "Street_Slab and Main_Tower present",
+    }],
+    visualScore: 84,
+    regressions: [],
+    repairable: false,
+    nextAction: "Extract and build diner_corner holon",
+  });
+  assert.equal(parentSubRev.isError, undefined, JSON.stringify(parentSubRev.content));
+
+  // 4. Extract diner_corner Camera-Zone Holon -> verify pairedReference slot 0 & locked Holon_Main_Camera
+  const extracted = await call("scene_extract_substrate", { parentSceneId: parentId, holonId: "diner_corner" });
+  assert.equal(extracted.isError, undefined, JSON.stringify(extracted.content));
+  const childId = (extracted.structuredContent as any).id as string;
+  const childInit = await poll(childId);
+  assert.equal(childInit.references.length, 1);
+  assert.match(childInit.references[0].label, /\[Paired reference-2\] Diner corner/, "Child slot 0 must inherit pairedReference (reference-2)");
+  assert.equal(childInit.substratePatch.lockedCameraName, "Holon_Main_Camera");
+
+  // 5. Plan child scene with node-level box check AND objectName-scoped box check
+  const childPlan = await call("scene_plan", {
+    sceneId: childId,
+    summary: "Diner counter and sign aligned to locked Camera 2 perspective",
+    criteria: [{ id: "diner_crit", description: "Counter and sign fill target boxes", severity: "blocker" }],
+    steps: ["Build Diner_Counter and Diner_Sign within bounds and align mask boxes"],
+    visualThreshold: 80,
+    referenceAnchors: [
+      { id: "stall_anchor", description: "Diner stall", targetBox: [0.35, 0.30, 0.65, 0.70] },
+      { id: "sign_anchor", description: "Diner top sign", targetBox: [0.425, 0.30, 0.575, 0.40] },
+    ],
+    referenceChecks: [
+      {
+        id: "diner_stall_local_box",
+        kind: "box",
+        reference: "reference",
+        nodeId: "stall",
+        targetBox: [0.35, 0.30, 0.65, 0.70],
+        tolerance: 0.05,
+      },
+      {
+        id: "sign_subbox",
+        kind: "box",
+        reference: "reference",
+        nodeId: "stall",
+        objectName: "Diner_Sign",
+        targetBox: [0.425, 0.30, 0.575, 0.40],
+        tolerance: 0.05,
+      },
+    ],
+    graph: [
+      { id: "stall", label: "Diner Stall", kind: "object", parentId: null, blenderObjectNames: ["Diner_Counter", "Diner_Sign"], description: "Procedural diner counter and neon sign" },
+    ],
+    assets: [{ nodeId: "stall", kind: "structure", reason: "Procedural diner counter + sign" }],
+    workflow: {
+      stages: [
+        { name: "geometry", criterionIds: ["diner_crit"], budget: 3 },
+        { name: "composition", criterionIds: ["diner_crit"], budget: 4 },
+        { name: "final", criterionIds: ["diner_crit"], budget: 2 },
+      ],
+    },
+  });
+  assert.equal(childPlan.isError, undefined, JSON.stringify(childPlan.content));
+  const childPlanRev = await call("scene_plan_review", {
+    sceneId: childId,
+    checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "Checked" })),
+    referenceEvidence: [{ reference: "reference", observation: "Diner counter + top sign in [0.35, 0.30, 0.65, 0.70]" }],
+  });
+  assert.equal(childPlanRev.isError, undefined, JSON.stringify(childPlanRev.content));
+
+  // 6. Attempt to tamper with locked Holon_Main_Camera -> must fail and roll back cleanly!
+  const tamperEdit = await call("scene_edit", {
+    sceneId: childId,
+    code: `
+import bpy
+bpy.data.objects["Holon_Main_Camera"].location.x += 4.0
+`,
+  });
+  assert.equal(tamperEdit.isError, undefined, JSON.stringify(tamperEdit.content));
+  const camTampered = await poll(childId, "failed");
+  assert.match(camTampered.job.error, /Substrate violation: paired camera Holon_Main_Camera/);
+  assert.equal(camTampered.iteration, 0);
+
+  // 7. Build Diner_Counter + Diner_Sign deliberately offset by X = -2.0m first
+  await call("scene_edit", {
+    sceneId: childId,
+    code: `
+import bpy
+
+scene = bpy.context.scene
+scene.cycles.samples = 4
+
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-2.0, 0.0, 1.735))
+counter = bpy.context.active_object
+counter.name = "Diner_Counter"
+counter.scale = (2.12, 0.40, 1.59)
+counter["scene_node_id"] = "stall"
+
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-2.0, 0.0, 2.794))
+sign = bpy.context.active_object
+sign.name = "Diner_Sign"
+sign.scale = (1.06, 0.40, 0.53)
+sign["scene_node_id"] = "stall"
+`,
+  });
+  const childGeom = await poll(childId);
+  assert.equal(childGeom.inspection.summary.holonBoundsCheck.status, "passed");
+
+  // Advance child from geometry -> composition
+  await call("scene_review", {
+    sceneId: childId,
+    iteration: 1,
+    inspectionId: childGeom.inspection.id,
+    criteria: [{ id: "diner_crit", passed: true, evidence: "Geometry created" }],
+    referenceEvidence: [{ reference: "reference", observation: "Geometry ready", matches: true }],
+    observations: [{
+      criterionId: "diner_crit",
+      nodeId: "stall",
+      referenceView: "reference",
+      target: "Diner geometry",
+      actual: "Created",
+      evidence: "Render",
+      sceneEvidence: "In bounds",
+    }],
+    visualScore: 85,
+    regressions: [],
+    repairable: false,
+    nextAction: "Enter composition",
+  });
+
+  // Run composition measurement on misaligned stall -> must report failed box checks!
+  await call("scene_edit", { sceneId: childId, code: "# evaluate misaligned box checks" });
+  const childMisaligned = await poll(childId);
+  const misalignedChecks = childMisaligned.inspection.summary.referenceMeasurements as any[];
+  assert.equal(misalignedChecks.length, 2);
+  assert.equal(misalignedChecks[0].status, "failed", "Shifted stall must fail kind=box check");
+  assert.ok(misalignedChecks[0].maxError > 0.2, `Expected maxError > 0.2, got ${misalignedChecks[0].maxError}`);
+
+  // Verify images="alignment" returns 45% magenta-reference blended overlay PNG!
+  const alignRes = await call("scene_get", { sceneId: childId, images: "alignment", referenceName: "reference" });
+  assert.equal(alignRes.isError, undefined, JSON.stringify(alignRes.content));
+  const alignImgBlock = alignRes.content.find((c): c is { type: "image"; data: string; mimeType: string } => c.type === "image");
+  assert.ok(alignImgBlock, "images=alignment must return an overlay PNG");
+  const decodedOverlay = PNG.sync.read(Buffer.from(alignImgBlock.data, "base64"));
+  assert.deepEqual([decodedOverlay.width, decodedOverlay.height], [160, 120]);
+  // Corner pixel (4, 4) blends dark render background with solid magenta [230, 20, 190] at 45%
+  const cornerIdx = (160 * 4 + 4) * 4;
+  const cr = decodedOverlay.data[cornerIdx]!;
+  const cg = decodedOverlay.data[cornerIdx + 1]!;
+  const cb = decodedOverlay.data[cornerIdx + 2]!;
+  assert.ok(cr >= 95 && cb >= 75 && cr - cg >= 50, `Expected 45% magenta blend at corner, got RGB=(${cr},${cg},${cb})`);
+
+  // Reject misaligned composition review, then slide Diner_Counter & Diner_Sign to X = 0.0m!
+  const childMisalignedRev = await call("scene_review", {
+    sceneId: childId,
+    iteration: 2,
+    inspectionId: childMisaligned.inspection.id,
+    criteria: [{ id: "diner_crit", passed: false, evidence: "Shifted left by 2m" }],
+    referenceEvidence: [{ reference: "reference", observation: "Shifted left", matches: false }],
+    referenceAlignment: [
+      { id: "stall_anchor", renderBox: [0.07, 0.30, 0.37, 0.70], evidence: "Shifted left" },
+      { id: "sign_anchor", renderBox: [0.14, 0.30, 0.29, 0.40], evidence: "Shifted left" },
+    ],
+    observations: [{
+      criterionId: "diner_crit",
+      nodeId: "stall",
+      referenceView: "reference",
+      target: "[0.35, 0.30, 0.65, 0.70]",
+      actual: JSON.stringify(misalignedChecks[0].actualBox),
+      evidence: "Alignment overlay",
+      sceneEvidence: "X=-2.0",
+      reason: "Shifted 2m left of camera center",
+      correction: "Set Diner_Counter and Diner_Sign location.x = 0.0",
+      acceptance: "Both mask boxes pass within 0.05 tolerance",
+    }],
+    visualScore: 65,
+    regressions: [],
+    repairable: true,
+    nextAction: "Move Diner_Counter and Diner_Sign to X=0.0",
+  });
+  assert.equal(childMisalignedRev.isError, undefined, JSON.stringify(childMisalignedRev.content));
+
+  const fixChildEdit = await call("scene_edit", {
+    sceneId: childId,
+    code: `
+import bpy
+bpy.data.objects["Diner_Counter"].location.x = 0.0
+bpy.data.objects["Diner_Sign"].location.x = 0.0
+`,
+  });
+  assert.equal(fixChildEdit.isError, undefined, JSON.stringify(fixChildEdit.content));
+  const childAligned = await poll(childId);
+  const alignedChecks = childAligned.inspection.summary.referenceMeasurements as any[];
+  assert.equal(alignedChecks[0].status, "passed", JSON.stringify(alignedChecks[0]));
+  assert.equal(alignedChecks[1].status, "passed", JSON.stringify(alignedChecks[1]));
+  const childActualBox = alignedChecks[0].actualBox as [number, number, number, number];
+
+  // Advance child composition -> final -> completed autonomously
+  await call("scene_review", {
+    sceneId: childId,
+    iteration: 3,
+    inspectionId: childAligned.inspection.id,
+    criteria: [{ id: "diner_crit", passed: true, evidence: "Counter and sign mask boxes aligned" }],
+    referenceEvidence: [{ reference: "reference", observation: "Aligned", matches: true }],
+    referenceAlignment: [
+      { id: "stall_anchor", renderBox: childActualBox, evidence: "Aligned" },
+      { id: "sign_anchor", renderBox: alignedChecks[1].actualBox, evidence: "Aligned" },
+    ],
+    observations: [{
+      criterionId: "diner_crit",
+      nodeId: "stall",
+      referenceView: "reference",
+      target: "[0.35, 0.30, 0.65, 0.70]",
+      actual: JSON.stringify(childActualBox),
+      evidence: "Alignment overlay",
+      sceneEvidence: "X=0.0",
+    }],
+    visualScore: 92,
+    regressions: [],
+    repairable: false,
+    nextAction: "Proceed to final",
+  });
+  await call("scene_edit", { sceneId: childId, code: "# final child pass" });
+  const childFinal = await poll(childId);
+  const childDone = await call("scene_review", {
+    sceneId: childId,
+    iteration: 4,
+    inspectionId: childFinal.inspection.id,
+    criteria: [{ id: "diner_crit", passed: true, evidence: "Final child holon ready" }],
+    referenceEvidence: [{ reference: "reference", observation: "Aligned", matches: true }],
+    referenceAlignment: [
+      { id: "stall_anchor", renderBox: childActualBox, evidence: "Aligned" },
+      { id: "sign_anchor", renderBox: alignedChecks[1].actualBox, evidence: "Aligned" },
+    ],
+    observations: [{
+      criterionId: "diner_crit",
+      nodeId: "stall",
+      referenceView: "reference",
+      target: "Final diner corner",
+      actual: "Complete",
+      evidence: "Render",
+      sceneEvidence: "Verified",
+    }],
+    visualScore: 94,
+    regressions: [],
+    repairable: false,
+    nextAction: "Assemble into parent",
+  });
+  assert.equal((childDone.structuredContent as any).stage, "completed");
+
+  // 8. Assemble diner_corner into parent scene (now in composition, so referenceMeasurements run immediately!)
+  const asm = await call("scene_assemble", {
+    sceneId: parentId,
+    items: [{ holonId: "diner_corner", childSceneId: childId }],
+  });
+  assert.equal(asm.isError, undefined, JSON.stringify(asm.content));
+  const parentComp1 = await poll(parentId);
+  const parentMeas1 = parentComp1.inspection.summary.referenceMeasurements as any[];
+  const ptMeas1 = parentMeas1.find((m) => m.id === "tower_center_pt")!;
+  const boxMeas1 = parentMeas1.find((m) => m.id === "diner_stall_box")!;
+
+  assert.equal(ptMeas1.status, "unmeasurable", "Unparented raycast-cheated Empty MUST be rejected");
+  assert.match(ptMeas1.reason ?? "", /must be parented to a mapped object/);
+  assert.equal(boxMeas1.status, "passed", JSON.stringify(boxMeas1));
+  for (let i = 0; i < 4; i++) {
+    assert.ok(
+      Math.abs(boxMeas1.actualBox[i] - childActualBox[i]!) <= 0.01,
+      `Parent Camera 2 box ${JSON.stringify(boxMeas1.actualBox)} must match child Holon_Main_Camera box ${JSON.stringify(childActualBox)} 1:1`,
+    );
+  }
+
+  // Reject unmeasurable point check, then properly parent Cheat_Peak to Main_Tower -> both checks pass!
+  const parentRejRev = await call("scene_review", {
+    sceneId: parentId,
+    iteration: 2,
+    inspectionId: parentComp1.inspection.id,
+    criteria: [{ id: "cyber_layout", passed: false, evidence: "Landmark Empty unparented" }],
+    referenceEvidence: [
+      { reference: "reference", observation: "Tower landmark unparented", matches: true },
+      { reference: "reference-2", observation: "Diner stall aligned 1:1", matches: true },
+    ],
+    referenceAlignment: [
+      { id: "tower_anchor", renderBox: [0.35, 0.30, 0.65, 0.70], evidence: "Aligned" },
+      { id: "street_anchor", renderBox: [0.05, 0.50, 0.95, 0.95], evidence: "Aligned" },
+    ],
+    observations: [{
+      criterionId: "cyber_layout",
+      nodeId: "main_tower",
+      referenceView: "reference",
+      target: "Parented landmark",
+      actual: "Unparented Empty",
+      evidence: "referenceMeasurements",
+      sceneEvidence: ptMeas1.reason,
+      reason: "Cheat_Peak has parent=None",
+      correction: "Parent Cheat_Peak directly to Main_Tower",
+      acceptance: "tower_center_pt status becomes passed",
+    }],
+    visualScore: 86,
+    regressions: [],
+    repairable: true,
+    nextAction: "Parent Cheat_Peak directly to Main_Tower",
+  });
+  assert.equal(parentRejRev.isError, undefined, JSON.stringify(parentRejRev.content));
+  const parentPaused = await poll(parentId);
+  const rejDec = await call("scene_review_decision", {
+    sceneId: parentId,
+    approved: false,
+    reviewId: parentPaused.workflowState.pendingDecision.reviewId,
+    feedback: "Parent Cheat_Peak directly to Main_Tower",
+  });
+  assert.equal(rejDec.isError, undefined, JSON.stringify(rejDec.content));
+
+  const fixParentEdit = await call("scene_edit", {
+    sceneId: parentId,
+    code: `
+import bpy
+tower = bpy.data.objects["Main_Tower"]
+peak = bpy.data.objects["Cheat_Peak"]
+world_mat = peak.matrix_world.copy()
+peak.parent = tower
+peak.matrix_parent_inverse = tower.matrix_world.inverted()
+peak.matrix_world = world_mat
+`,
+  });
+  assert.equal(fixParentEdit.isError, undefined, JSON.stringify(fixParentEdit.content));
+  const parentComp2 = await poll(parentId);
+  const parentMeas2 = parentComp2.inspection.summary.referenceMeasurements as any[];
+  assert.equal(parentMeas2.find((m) => m.id === "tower_center_pt")!.status, "passed");
+  assert.equal(parentMeas2.find((m) => m.id === "diner_stall_box")!.status, "passed");
+
+  return {
+    parentId,
+    childId,
+    childActualBox,
+    parentActualBox: boxMeas1.actualBox,
+    antiCheatVerified: true,
+    blendedOverlayCornerRgb: [cr, cg, cb],
+  };
+}

@@ -194,7 +194,10 @@ ${sceneSummaryCode(options)}
 `;
 }
 
-export function substrateGuardCode(patchObjectName = "Substrate_Reference_Patch"): [string, string] {
+export function substrateGuardCode(
+  patchObjectName = "Substrate_Reference_Patch",
+  lockedCameraName?: string,
+): [string, string] {
   return [`
 import hashlib as _sub_hashlib, json as _sub_json
 from array import array as _sub_array
@@ -213,16 +216,43 @@ def _sub_capture(name):
     mat_world = [[round(float(v), 6) for v in row] for row in obj.matrix_world]
     mods = [(m.name, m.type) for m in obj.modifiers]
     return _sub_json.dumps([obj.name, bool(obj.hide_render), mat_world, len(mesh.vertices), len(mesh.polygons), geom_hash, mods], sort_keys=True)
+def _sub_camera_capture(cam_name):
+    if not cam_name:
+        return None
+    sc = bpy.context.scene
+    cam = sc.objects.get(cam_name)
+    if cam is None or cam.type != "CAMERA" or sc.camera != cam:
+        return None
+    mat_world = [[round(float(v), 6) for v in row] for row in cam.matrix_world]
+    cd = cam.data
+    return _sub_json.dumps([
+        cam.name, mat_world, cd.type,
+        round(float(cd.lens), 6), round(float(cd.ortho_scale), 6),
+        round(float(cd.sensor_width), 6), round(float(cd.sensor_height), 6),
+        cd.sensor_fit, round(float(cd.shift_x), 6), round(float(cd.shift_y), 6),
+        bool(sc.render.use_border),
+    ], sort_keys=True)
 bpy.context.view_layer.update()
 _sub_patch_name = ${JSON.stringify(patchObjectName)}
 _sub_before = _sub_capture(_sub_patch_name)
 if _sub_before is None:
     raise RuntimeError("Substrate violation: missing read-only " + _sub_patch_name)
+_sub_locked_cam_name = ${lockedCameraName ? JSON.stringify(lockedCameraName) : "None"}
+_sub_cam_before = _sub_camera_capture(_sub_locked_cam_name)
+_sub_res_before = (int(bpy.context.scene.render.resolution_x), int(bpy.context.scene.render.resolution_y))
+if _sub_locked_cam_name and _sub_cam_before is None:
+    raise RuntimeError("Substrate violation: missing or inactive locked paired camera " + _sub_locked_cam_name)
 `, `
 bpy.context.view_layer.update()
 _sub_after = _sub_capture(_sub_patch_name)
 if _sub_after != _sub_before:
     raise RuntimeError("Substrate violation: " + _sub_patch_name + " is read-only and cannot be modified, moved, or deleted.")
+if _sub_locked_cam_name:
+    _sub_cam_after = _sub_camera_capture(_sub_locked_cam_name)
+    _sub_res_after = (int(bpy.context.scene.render.resolution_x), int(bpy.context.scene.render.resolution_y))
+    _aspect_ok = abs(_sub_res_after[0] * _sub_res_before[1] - _sub_res_after[1] * _sub_res_before[0]) <= max(_sub_res_before[0], _sub_res_before[1])
+    if _sub_cam_after != _sub_cam_before or not _aspect_ok:
+        raise RuntimeError("Substrate violation: paired camera " + _sub_locked_cam_name + " and its reference aspect ratio are locked to the parent reference view and cannot be modified.")
 `];
 }
 

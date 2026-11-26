@@ -26,6 +26,7 @@ export type HolonSpec = {
   worldBounds: WorldBounds;
   localOrigin: [number, number, number];
   groundMargin?: number;
+  pairedReference?: HolonCroppedReference["sourceReference"];
   ports?: HolonPort[];
   croppedReferences?: HolonCroppedReference[];
   childSceneId?: string;
@@ -127,8 +128,12 @@ export function validateHolonSpecs(
         tolerance: port.tolerance,
       };
     });
-    if ((holon.croppedReferences?.length ?? 0) > 6) {
-      throw new Error(`Holon ${holon.holonId} supports at most 6 cropped references.`);
+    if (holon.pairedReference !== undefined && !refSet.has(holon.pairedReference)) {
+      throw new Error(`Holon ${holon.holonId} pairedReference refers to unavailable asset ${holon.pairedReference}.`);
+    }
+    const maxCrops = holon.pairedReference ? 5 : 6;
+    if ((holon.croppedReferences?.length ?? 0) > maxCrops) {
+      throw new Error(`Holon ${holon.holonId} supports at most ${maxCrops} cropped references${holon.pairedReference ? " when pairedReference is set" : ""}.`);
     }
     const croppedReferences = holon.croppedReferences?.map((crop) => {
       if (!refSet.has(crop.sourceReference)) {
@@ -153,6 +158,7 @@ export function validateHolonSpecs(
       },
       localOrigin: [...holon.localOrigin] as [number, number, number],
       groundMargin,
+      ...(holon.pairedReference ? { pairedReference: holon.pairedReference } : {}),
       ...(ports?.length ? { ports } : {}),
       ...(croppedReferences?.length ? { croppedReferences } : {}),
       ...(holon.childSceneId ? { childSceneId: holon.childSceneId } : {}),

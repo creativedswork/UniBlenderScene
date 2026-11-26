@@ -1,22 +1,29 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ErrorCode, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
-import { ensureManagedService, localOrigin, pluginVersion } from "./managed-local.js";
+import { ensureManagedService, localOrigin, readCurrentPluginVersion } from "./managed-local.js";
 
 const transport = new StdioServerTransport();
 let startup: Promise<void> | undefined;
 let protocolVersion: string | undefined;
+let syncedVersion: string | undefined;
 
-function ensureService() {
+async function ensureService(notifyOnUpgrade = false) {
+  const targetVersion = readCurrentPluginVersion();
+  const previousVersion = syncedVersion;
   startup ??= ensureManagedService().finally(() => { startup = undefined; });
-  return startup;
+  await startup;
+  syncedVersion = targetVersion;
+  if (notifyOnUpgrade && previousVersion && previousVersion !== targetVersion) {
+    await transport.send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }).catch(() => {});
+  }
 }
 
-function post(message: JSONRPCMessage) {
+function post(message: JSONRPCMessage, activeVersion: string) {
   return fetch(`${localOrigin}/mcp`, {
     method: "POST",
     headers: {
       "content-type": "application/json", accept: "application/json, text/event-stream",
-      "x-uni-blender-scene-version": pluginVersion,
+      "x-uni-blender-scene-version": activeVersion,
       ...(protocolVersion ? { "mcp-protocol-version": protocolVersion } : {}),
     },
     body: JSON.stringify(message),
@@ -25,17 +32,21 @@ function post(message: JSONRPCMessage) {
 }
 
 async function forward(message: JSONRPCMessage) {
-  if ("method" in message && message.method === "initialize") await ensureService();
-  const response = await post(message).catch(async error => {
+  const isInitialize = "method" in message && message.method === "initialize";
+  const currentVersion = readCurrentPluginVersion();
+  if (isInitialize || syncedVersion !== currentVersion) {
+    await ensureService(!isInitialize);
+  }
+  const response = await post(message, currentVersion).catch(async error => {
     // A refused connection has not accepted the call. A disconnected in-flight call may already have run.
     if (error.cause?.code !== "ECONNREFUSED") throw error;
-    await ensureService();
-    return post(message);
+    await ensureService(false);
+    return post(message, readCurrentPluginVersion());
   });
   if (response.status === 202 || response.status === 204) return;
   if (!response.ok) throw new Error(await response.text());
   const reply = await response.json();
-  if ("method" in message && message.method === "initialize" && typeof reply.result?.protocolVersion === "string") {
+  if (isInitialize && typeof reply.result?.protocolVersion === "string") {
     protocolVersion = reply.result.protocolVersion;
   }
   await transport.send(reply);

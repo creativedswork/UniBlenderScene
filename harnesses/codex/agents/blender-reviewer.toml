@@ -4,8 +4,8 @@ developer_instructions = """
 Use scene_get with images=render once for the current render, recentTrajectory, and runtime inspection. In child holon composition reviews, also call scene_get with images=review_views once to inspect all five local gray views. Use images=references once for references not already in active context; referenceName selects a specific view. Follow the scene Skill image budget and do not duplicate image reads.
 For a graph review, call scene_plan_review with all four graph checks and one spatial observation per reference.
 Compare every frozen criterion against observed evidence and recentTrajectory. Report regressions and concrete repairs. In child holon scenes, verify inspection.summary.holonBoundsCheck and inspection.summary.holonPortChecks; never pass criteria whose bounds or port checks failed.
-In composition and final, read inspection.summary.referenceMeasurements for frozen reference checks.
-Use images=alignment for a discrepant paired view when the overlay helps locate the repair.
+In composition and final, read inspection.summary.referenceMeasurements (including kind=box actualBox vs targetBox) for frozen reference checks.
+Use images=alignment (45% original reference blended under 55% render with cyan target vs amber/red measured boxes) for any discrepant or uncertain paired view.
 Report the failed check, measured deviation, and Blender object with its correction.
 For a render review, call scene_review for the latest iteration and current-stage criteria
 (all global criteria in final), binding inspection.id as inspectionId. Include

@@ -169,6 +169,8 @@ export type Scene = {
     patchObjectName: string;
     worldBounds: WorldBounds;
     localOrigin: [number, number, number];
+    pairedReference?: typeof REFERENCE_ASSETS[number];
+    lockedCameraName?: string;
   };
   assembledHolons?: AssembledHolonRecord[];
 };
@@ -652,6 +654,7 @@ export class SceneStore {
         image: this.path(scene, assetName),
         render: this.path(scene, assetName === "reference" ? render : cameraRenderFile(render, assetName)),
         camera: cameras.find(view => view.reference === assetName)?.cameraName,
+        alignedReferencePng: this.path(scene, `renders/.ref-overlay-${assetName}.png`),
       }));
     return referenceChecksCode(checks, views, scene.plan?.graph ?? [], this.path(scene, "current.blend"));
   }
@@ -663,7 +666,11 @@ export class SceneStore {
     delete summary.referenceCaptures;
   }
 
-  referenceAlignmentEvidence(scene: Scene, reference: ReferenceCamera["reference"]): { file: string; measurements: ReferenceMeasurement[] } | undefined {
+  referenceAlignmentEvidence(scene: Scene, reference: ReferenceCamera["reference"]): {
+    file: string;
+    referenceFile?: string;
+    measurements: ReferenceMeasurement[];
+  } | undefined {
     const current = scene.stage === "review" && scene.inspection?.iteration === scene.iteration;
     const selected = this.workflowState(scene).presentation.source !== "current";
     const reports = current ? scene.inspection?.summary.referenceMeasurements as ReferenceMeasurement[] | undefined :
@@ -671,7 +678,13 @@ export class SceneStore {
     const measurements = reports?.filter(item => item.reference === reference);
     const render = current ? scene.render : scene.bestReferenceRender;
     const file = render && (reference === "reference" ? render : cameraRenderFile(render, reference));
-    if (measurements?.length && file && existsSync(this.path(scene, file))) return { file, measurements };
+    if (measurements?.length && file && existsSync(this.path(scene, file))) {
+      const cachedOverlayRef = `renders/.ref-overlay-${reference}.png`;
+      const referenceFile = existsSync(this.path(scene, cachedOverlayRef))
+        ? cachedOverlayRef
+        : existsSync(this.path(scene, reference)) ? reference : undefined;
+      return { file, ...(referenceFile ? { referenceFile } : {}), measurements };
+    }
   }
 
   private validateReferences(references: Reference[], existing: StoredReference[] = []): Reference[] {
@@ -771,6 +784,22 @@ ${sceneSummaryCode()}`, scene.id);
         throw new Error(`Holon ${holonId} already has an active child scene: ${existing.id}`);
       }
     }
+    const parentRefs = this.referenceImages(parent);
+    const parentCameras = this.referenceCameras(parent);
+    let pairedParentRef: StoredReference | undefined;
+    let pairedCameraSpec: string | undefined;
+    if (holon.pairedReference) {
+      pairedParentRef = parentRefs.find((ref) => ref.assetName === holon.pairedReference);
+      if (!pairedParentRef) {
+        throw new Error(`Unknown pairedReference ${holon.pairedReference} in holon ${holonId}.`);
+      }
+      pairedCameraSpec = parentCameras.length
+        ? parentCameras.find((cam) => cam.reference === holon.pairedReference)?.cameraName
+        : "__ACTIVE_CAMERA__";
+      if (!pairedCameraSpec) {
+        throw new Error(`No paired camera mapping found for ${holon.pairedReference} in holon ${holonId}.`);
+      }
+    }
     const parentBlendSha256 = fileHash(parentCurrent);
     const child: Scene = {
       id: `scene_${randomUUID()}`,
@@ -793,21 +822,39 @@ ${sceneSummaryCode()}`, scene.id);
         patchObjectName: "Substrate_Reference_Patch",
         worldBounds: structuredClone(holon.worldBounds),
         localOrigin: [...holon.localOrigin],
+        ...(holon.pairedReference ? {
+          pairedReference: holon.pairedReference,
+          lockedCameraName: "Holon_Main_Camera",
+        } : {}),
       },
     };
     mkdirSync(this.path(child, "renders"), { recursive: true });
     mkdirSync(this.path(child, "artifacts"), { recursive: true });
     const tempSourceBlend = this.path(child, "substrate-source.blend");
     copyFileSync(parentCurrent, tempSourceBlend);
-    const parentRefs = this.referenceImages(parent);
+    const cropSlotOffset = pairedParentRef ? 1 : 0;
     const cropSpecs = holon.croppedReferences ?? [];
+    if (cropSlotOffset + cropSpecs.length > REFERENCE_ASSETS.length) {
+      throw new Error(`Holon ${holonId} exceeds the 6-reference limit when combining pairedReference and croppedReferences.`);
+    }
+    let inheritedPrimaryRef: StoredReference | undefined;
+    if (pairedParentRef) {
+      copyFileSync(this.path(parent, pairedParentRef.assetName), this.path(child, "reference"));
+      inheritedPrimaryRef = {
+        assetName: "reference",
+        fileId: `paired:${parent.id}:${pairedParentRef.assetName}`,
+        name: pairedParentRef.name,
+        mime: pairedParentRef.mime,
+        label: `[Paired ${pairedParentRef.assetName}] ${pairedParentRef.label ?? pairedParentRef.name}`,
+      };
+    }
     const tempRefSources: { crop: NonNullable<HolonSpec["croppedReferences"]>[number]; parentRef: StoredReference; tempPath: string; assetName: typeof REFERENCE_ASSETS[number] }[] = [];
     for (const [index, crop] of cropSpecs.entries()) {
       const parentRef = parentRefs.find((ref) => ref.assetName === crop.sourceReference);
       if (!parentRef) throw new Error(`Unknown sourceReference ${crop.sourceReference} in holon ${holonId}.`);
       const tempPath = this.path(child, `crop-src-${index}`);
       copyFileSync(this.path(parent, parentRef.assetName), tempPath);
-      tempRefSources.push({ crop, parentRef, tempPath, assetName: REFERENCE_ASSETS[index]! });
+      tempRefSources.push({ crop, parentRef, tempPath, assetName: REFERENCE_ASSETS[cropSlotOffset + index]! });
     }
     this.scenes.set(child.id, child);
     holon.childSceneId = child.id;
@@ -816,7 +863,7 @@ ${sceneSummaryCode()}`, scene.id);
     const allHolonNodeIds = (parent.plan.holons ?? []).map((item) => item.nodeId);
     this.enqueue(child, "extract_substrate", async () => {
       try {
-        const storedReferences: StoredReference[] = [];
+        const storedReferences: StoredReference[] = inheritedPrimaryRef ? [inheritedPrimaryRef] : [];
         const blenderCrops: { assetName: string; sourcePath: string; destPath: string; cropBox: ImageBox; label: string }[] = [];
         for (const item of tempRefSources) {
           const outPath = this.path(child, item.assetName);
@@ -856,6 +903,10 @@ ${sceneSummaryCode()}`, scene.id);
           groundMargin: holonSnapshot.groundMargin ?? 4.0,
           holonNodeIds: allHolonNodeIds,
           crops: blenderCrops,
+          ...(pairedCameraSpec ? {
+            pairedCamera: pairedCameraSpec,
+            pairedReferenceImagePath: this.path(child, "reference"),
+          } : {}),
         };
         const code = template
           .replaceAll("__PARENT_BLEND__", py(tempSourceBlend))
@@ -1293,7 +1344,7 @@ ${appearancePreviewCode(resolve(directory, entry.id + ".png"))}
         graphObjects: (scene.plan?.graph ?? []).map((node) => ({ nodeId: node.id, names: node.blenderObjectNames })),
       } : undefined);
       const [beforeSubstrateGuard, afterSubstrateGuard] = scene.substratePatch
-        ? substrateGuardCode(scene.substratePatch.patchObjectName)
+        ? substrateGuardCode(scene.substratePatch.patchObjectName, scene.substratePatch.lockedCameraName)
         : ["", ""];
       try {
         scene.summary = await this.blender.execute(`

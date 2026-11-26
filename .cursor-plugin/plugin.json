@@ -1,7 +1,7 @@
 {
   "name": "uni-blender-scene",
   "displayName": "UniBlenderScene",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Blender scene creation and review for Codex, Claude Code, Cursor, and other agent harnesses, powered by shared Skills and MCP.",
   "author": {
     "name": "CreativeDSWork"

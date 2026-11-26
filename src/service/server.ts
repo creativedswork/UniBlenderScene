@@ -95,6 +95,7 @@ const holonSpecSchema = z.object({
   worldBounds: z.object({ min: vec3, max: vec3 }),
   localOrigin: vec3,
   groundMargin: z.number().min(0).max(500).optional(),
+  pairedReference: z.enum(REFERENCE_ASSETS).optional().describe("Optional parent reference view (e.g. reference-4) paired with this camera-zone holon. Inherits that view as primary reference and locks Holon_Main_Camera to its translated pose."),
   ports: z.array(holonPortSchema).max(32).optional(),
   croppedReferences: z.array(holonCroppedReferenceSchema).max(6).optional(),
   childSceneId: z.string().regex(/^scene_[a-f0-9-]+$/).optional(),
@@ -113,6 +114,7 @@ const referenceCheck = z.object({
 }).and(z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("point"), landmarkId: z.string().trim().min(1).max(100), target: imagePoint }),
   z.object({ kind: z.literal("edge"), side: z.enum(["left", "right"]), target: z.array(imagePoint).min(2).max(16) }),
+  z.object({ kind: z.literal("box"), targetBox: imageBox, objectName: z.string().trim().min(1).max(256).optional() }),
 ]));
 const referenceEvidence = z.array(z.object({ reference: z.enum(REFERENCE_ASSETS), observation: z.string().min(1).max(4000) })).max(6);
 const referenceFile = z.object({
@@ -202,7 +204,7 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
         compositionApproval: z.boolean().optional(),
       })).optional(),
       referenceAnchors: jsonOr(z.array(z.object({ id: z.string().min(1).max(80), description: z.string().min(1).max(2000), targetBox: imageBox })).min(2).max(8)).optional().describe("Camera/composition boxes in the stored primary reference only, even when appearance criteria target an auxiliary image. Also accepts a JSON-encoded string."),
-      referenceChecks: jsonOr(z.array(referenceCheck).max(48)).optional().describe("Frozen point and visible edge checks per paired reference. Use normalized [x,y] from the top left and a graph node ID. Points project a mapped Empty with scene_landmark_id. Edges measure the stated side of the node mask at increasing reference y values. The service gates composition and final acceptance. Existing checks carry across refinements. Also accepts a JSON-encoded string."),
+      referenceChecks: jsonOr(z.array(referenceCheck).max(48)).optional().describe("Frozen mask box, point, and visible edge checks per paired reference (reference through reference-6). Prefer kind=box (targetBox [left, top, right, bottom], optional objectName) to measure true visible object mask bounds without Empty landmarks. Points project a parented Empty with scene_landmark_id inside its parent mesh bounds. Edges measure the stated side of the node mask at increasing reference y values. The service gates composition and final acceptance. Also accepts a JSON-encoded string."),
       steps: z.array(z.string().min(1).max(3000)).min(1).max(8),
       visualThreshold: z.number().min(0).max(100).default(85),
     }, annotations: write,
@@ -325,9 +327,10 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       const reference = referenceName ?? REFERENCE_ASSETS[0];
       const evidence = store.referenceAlignmentEvidence(scene, reference);
       if (!evidence) throw new Error("Reference-check evidence is unavailable for the selected checkpoint and view.");
-      const overlay = referenceOverlay(await readFile(store.path(scene, evidence.file)), evidence.measurements);
+      const refBytes = evidence.referenceFile ? await readFile(store.path(scene, evidence.referenceFile)).catch(() => undefined) : undefined;
+      const overlay = referenceOverlay(await readFile(store.path(scene, evidence.file)), evidence.measurements, refBytes);
       output.content.push(
-        { type: "text", text: `Alignment for ${reference}. Cyan marks the frozen target. Amber marks the Blender measurement.` },
+        { type: "text", text: `Alignment for ${reference} (45% reference blended under 55% render). Cyan marks the frozen target; amber (passed) or red (failed) marks the Blender mask measurement.` },
         { type: "image", mimeType: "image/png", data: overlay.toString("base64") },
       );
       return output;

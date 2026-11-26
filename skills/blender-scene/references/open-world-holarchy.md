@@ -1,12 +1,24 @@
 # Open-world holonic decomposition & Generator-Critic waves
 
-Use this workflow alongside `SKILL.md` whenever a scene meets any open-world scale condition:
+Use this workflow alongside `SKILL.md` whenever a scene meets any open-world or multi-zone condition:
 
 - Estimated horizontal span exceeds **120 m**, or subject scale ratio (e.g. a 2 m prop inside a 1000 m valley) exceeds **1 : 100**.
 - The scene contains **3 or more** spatially distinct clusters (e.g. mountain backdrop, river bridge, harbor pier, village square, hilltop citadel).
+- **Camera-Zone close-up views**: 3 or more reference images include distinct local feature shots (such as a street-corner food stall, rooftop helipad, or elevated holographic corridor) where local props, signs, and characters need dedicated 1:1 framing alignment—even if total span is under 120 m.
 - Dense vegetation, rock, or prop scattering exceeds **200 instances**.
 
-Keep normal single-room, tabletop, or single-landmark requests on the standard single-scene workflow without `holons`.
+Keep normal single-room, tabletop, or single-landmark requests without distinct local feature zones on the standard single-scene workflow without `holons`.
+
+---
+
+## Reconciling multi-view references vs. AI concept image sets
+
+Before freezing `scene_plan`, inspect whether multiple supplied references come from **one strict Euclidean 3D space** (real photography / CAD / renders of one model) or a **thematic AI concept set** (where alley width, floor count, or distant skyline varies across shots):
+
+1. **Never tile one symmetric procedural loop across the whole scene** to satisfy conflicting shots.
+2. Anchor the shared main corridor/terrain and primary skyline opening to Image 1 (`reference` / `Reference Camera 1`).
+3. Stage distinct close-up vignettes (`reference-2`..`reference-6`, such as a night-market diner corner or an upper-canyon hologram bay) in dedicated corridor segments, cross-street intersections, or recessed plazas (`HolonSpec` zones) with bespoke asymmetric geometry matching that paired view.
+4. Bind **2–6 `kind: "box"` mask checks** per paired view in `referenceChecks` (covering storefronts, signs, hero props, vehicles, and characters)—never rely on a single `point` Empty per auxiliary view.
 
 ---
 
@@ -20,8 +32,9 @@ Keep normal single-room, tabletop, or single-landmark requests on the standard s
    - `worldBounds`: 3D `[min, max]` box in parent world meters. Child geometry outside `worldBounds` (+ 0.5 m XY / 1.0 m Z tolerance) blocks `scene_review`.
    - `localOrigin`: `[x, y, z]` world point mapped to `(0, 0, 0)` inside the child scene.
    - `groundMargin`: read-only terrain margin around `worldBounds` (default `4.0` m) so buildings and piers sit flush on real terrain slopes.
+   - `pairedReference`: optional parent reference asset (`"reference"`..`"reference-6"`) when a holon represents the local zone framed by a specific reference camera (Camera-Zone Holon). `scene_extract_substrate` copies that reference into child slot 0 (`reference`) and locks `Holon_Main_Camera` to the exact translated pose and aspect ratio of the parent's `Reference Camera N`, guaranteeing 1:1 pixel equivalence when assembled back into the parent scene.
    - `ports`: optional boundary connection points (`road`, `gate`, `bridge`, `waterway`, `sightline`, `contact`) with `worldPosition`, `worldDirection`, and `tolerance`. Tag matching child port Empties or meshes with `obj["scene_port_id"] = port.id` and orient local `+Y` along `worldDirection`.
-   - `croppedReferences`: optional normalized `[left, top, right, bottom]` crops of parent references so child reviews see crisp local detail instead of tiny distant pixels.
+   - `croppedReferences`: optional normalized `[left, top, right, bottom]` crops of parent references so child reviews see crisp local detail instead of tiny distant pixels (up to 5 crops when `pairedReference` occupies slot 0).
 3. Run `scene_plan_review` before any scene mutation.
 
 ### Stage 1 — Shared substrate first (`scene_edit` on parent)

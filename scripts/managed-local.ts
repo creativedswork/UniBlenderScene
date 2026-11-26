@@ -19,7 +19,28 @@ const port = Number(process.env.PORT ?? 4312);
 const bridgePort = Number(process.env.BLENDER_MCP_PORT ?? 9877);
 const workerCount = Number(process.env.BLENDER_WORKER_COUNT ?? 2);
 const startupPort = 4311;
-const version: string = JSON.parse(readFileSync(join(source, "package.json"), "utf8")).version;
+const defaultPkgPath = join(source, "package.json");
+let cachedPkgVersion: { path: string; version: string; expiresAt: number } | undefined;
+
+export function readCurrentPluginVersion(pkgPath = defaultPkgPath, force = false): string {
+  const now = Date.now();
+  if (!force && cachedPkgVersion && cachedPkgVersion.path === pkgPath && now < cachedPkgVersion.expiresAt) {
+    return cachedPkgVersion.version;
+  }
+  try {
+    const current = String(JSON.parse(readFileSync(pkgPath, "utf8")).version);
+    cachedPkgVersion = { path: pkgPath, version: current, expiresAt: now + 2000 };
+    return current;
+  } catch (error) {
+    if (cachedPkgVersion && cachedPkgVersion.path === pkgPath) {
+      cachedPkgVersion.expiresAt = now + 2000;
+      return cachedPkgVersion.version;
+    }
+    throw error;
+  }
+}
+
+const version: string = readCurrentPluginVersion(defaultPkgPath, true);
 const managedFile = join(logs, "managed.json");
 const idleMs = Number(process.env.UNIBLENDER_IDLE_MS ?? 600000);
 const numericVersions = new Intl.Collator("en", { numeric: true });
@@ -124,8 +145,8 @@ function runtimePath(releaseVersion: string) {
   return join(logs, `runtime-${releaseVersion}`);
 }
 
-async function prepareRuntime() {
-  const runtime = runtimePath(version);
+async function prepareRuntime(targetVersion: string) {
+  const runtime = runtimePath(targetVersion);
   if (existsSync(runtime)) return runtime;
   const staging = await mkdtemp(join(logs, "runtime-setup-"));
   try {
@@ -154,6 +175,7 @@ function checkSettings() {
 
 export async function ensureManagedService() {
   checkSettings();
+  const currentVersion = readCurrentPluginVersion();
   await withStartupLock(async () => {
     mkdirSync(logs, { recursive: true, mode: 0o700 });
     const old = readManaged();
@@ -162,18 +184,18 @@ export async function ensureManagedService() {
     if (occupied.length && !(active && occupied.length === 1 && occupied[0] === old.pid)) {
       throw new Error(`Port ${port} is occupied by a service outside this plugin's management. Use the existing HTTP configuration or stop the service you own before reconnecting.`);
     }
-    if (old && compareVersions(old.version, version) > 0) {
+    if (old && compareVersions(old.version, currentVersion) > 0) {
       throw new Error(`This project last ran UniBlenderScene ${old.version}. Reload the matching or newer plugin.`);
     }
     if (active) {
-      if (old.port !== port || old.bridgePort !== bridgePort || (old.bridgePorts && old.bridgePorts.length !== workerCount)) {
+      if (old.port !== port || old.bridgePort !== bridgePort || (old.version === currentVersion && old.bridgePorts && old.bridgePorts.length !== workerCount)) {
         throw new Error("The running service uses different ports. Restore its settings or wait for it to stop.");
       }
-      if (old.version === version && await health(version)) return;
+      if (old.version === currentVersion && await health(currentVersion)) return;
     }
-    const runtime = await prepareRuntime();
+    const runtime = await prepareRuntime(currentVersion);
     if (active && owned(old)) {
-      if (old.version !== version) {
+      if (old.version !== currentVersion) {
         try { process.kill(old.pid, "SIGTERM"); }
         catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
@@ -202,7 +224,7 @@ export async function ensureManagedService() {
     closeSync(output);
     await once(child, "spawn");
     child.unref();
-    const record: Managed = { pid: child.pid!, source: runtime, port, bridgePort, bridgePorts, version };
+    const record: Managed = { pid: child.pid!, source: runtime, port, bridgePort, bridgePorts, version: currentVersion };
     const temporary = `${managedFile}.${child.pid}`;
     try {
       writeFileSync(temporary, JSON.stringify(record), { mode: 0o600 });
@@ -211,13 +233,13 @@ export async function ensureManagedService() {
         if (child.exitCode !== null || child.signalCode !== null) {
           throw new Error(`UniBlenderScene exited during startup. Check ${join(logs, "mcp.log")}.`);
         }
-        return listeners(port).includes(record.pid) && await health(version);
+        return listeners(port).includes(record.pid) && await health(currentVersion);
       }, Date.now() + 65000, `UniBlenderScene did not become ready. Check ${join(logs, "mcp.log")}.`);
     } catch (error) {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
       throw error;
     }
-    if (old && old.version !== version) {
+    if (old && old.version !== currentVersion) {
       await rm(runtimePath(old.version), { recursive: true, force: true })
         .catch(error => console.error(`Could not remove the previous local runtime: ${error.message}`));
     }
