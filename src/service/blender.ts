@@ -444,10 +444,32 @@ def _scene_factors(requested):
 bpy.context.view_layer.update()
 _scene_frozen = ${JSON.stringify(frozen)}
 _scene_before = _scene_factors(_scene_frozen)
+_scene_locked_landmarks = {
+    o.name: (
+        o.get('scene_landmark_id'),
+        o.parent.name,
+        [[round(float(v), 6) for v in r] for r in o.matrix_local],
+        [[round(float(v), 6) for v in r] for r in o.matrix_parent_inverse],
+    )
+    for o in bpy.context.scene.objects
+    if 'geometry' in _scene_frozen and o.get('scene_landmark_id') is not None and o.parent is not None
+}
 ${revisionBefore}
 `, `
 bpy.context.view_layer.update()
 ${revisionAfter}
+for _lm_name, _lm_before in _scene_locked_landmarks.items():
+    _lm_obj = bpy.context.scene.objects.get(_lm_name)
+    if ${revisionScope ? "_lm_obj is not None and _scene_pointer(_lm_obj) in _scene_allowed_objects" : "False"}:
+        continue
+    _lm_after = (
+        _lm_obj.get('scene_landmark_id'),
+        _lm_obj.parent.name if _lm_obj.parent is not None else None,
+        [[round(float(v), 6) for v in r] for r in _lm_obj.matrix_local],
+        [[round(float(v), 6) for v in r] for r in _lm_obj.matrix_parent_inverse],
+    ) if _lm_obj is not None else None
+    if _lm_after != _lm_before:
+        raise RuntimeError('Stage scope violation: ${stage} changed frozen landmark Empty matrix_local on ' + _lm_name)
 _scene_after = _scene_factors(_scene_frozen)
 for _factor in _scene_frozen:
     if _scene_before[_factor] != _scene_after[_factor]:
@@ -795,5 +817,78 @@ finally:
      _reference_render.resolution_percentage, _reference_render.pixel_aspect_x,
      _reference_render.pixel_aspect_y, _reference_render.filepath) = _original_frame
     _reference_scene.cycles.samples = _original_samples
+`;
+}
+
+export function texturedReferenceRendersCode(shots: { cameraName: string; image: string; output: string }[]): string {
+  if (!shots.length) return "";
+  return `
+_tex_scene = bpy.context.scene
+_tex_render = _tex_scene.render
+_tex_shading = _tex_scene.display.shading
+_tex_orig_cam = _tex_scene.camera
+_tex_orig_engine = _tex_render.engine
+_tex_orig_color_mode = _tex_render.image_settings.color_mode
+_tex_orig_color_type = _tex_shading.color_type
+_tex_orig_light = _tex_shading.light
+_tex_orig_bg_type = _tex_shading.background_type
+_tex_orig_bg_color = tuple(_tex_shading.background_color)
+_tex_orig_frame = (_tex_render.resolution_x, _tex_render.resolution_y,
+                   _tex_render.resolution_percentage, _tex_render.pixel_aspect_x,
+                   _tex_render.pixel_aspect_y, _tex_render.filepath)
+_tex_orig_diffuse = {}
+try:
+    for _mat in bpy.data.materials:
+        if _mat.use_nodes and _mat.node_tree:
+            for _node in _mat.node_tree.nodes:
+                if _node.type == 'BSDF_PRINCIPLED' and 'Base Color' in _node.inputs and not _node.inputs['Base Color'].is_linked:
+                    _bc = tuple(_node.inputs['Base Color'].default_value)
+                    _dc = tuple(_mat.diffuse_color)
+                    if abs(_dc[0] - 0.8) < 0.02 and abs(_dc[1] - 0.8) < 0.02 and abs(_dc[2] - 0.8) < 0.02:
+                        _tex_orig_diffuse[_mat.name] = _dc
+                        _mat.diffuse_color = _bc
+                    break
+    _tex_render.engine = 'BLENDER_WORKBENCH'
+    _tex_shading.light = 'STUDIO'
+    try:
+        _tex_shading.color_type = 'TEXTURE'
+    except TypeError:
+        _tex_shading.color_type = 'MATERIAL'
+    _tex_shading.background_type = 'VIEWPORT'
+    _tex_shading.background_color = (0.16, 0.20, 0.26)
+    _tex_render.image_settings.file_format = 'PNG'
+    _tex_render.image_settings.color_mode = 'RGB'
+    _tex_render.resolution_percentage = 100
+    _tex_render.pixel_aspect_x = _tex_render.pixel_aspect_y = 1
+    for _shot in ${JSON.stringify(shots)}:
+        _cam = _tex_scene.objects.get(_shot["cameraName"]) if _shot["cameraName"] else _tex_orig_cam
+        if _cam is None or _cam.type != "CAMERA":
+            continue
+        _image = bpy.data.images.load(_shot["image"], check_existing=False)
+        try:
+            _width, _height = _image.size
+        finally:
+            bpy.data.images.remove(_image)
+        _scale = min(1, 768 / max(_width, _height))
+        _tex_render.resolution_x = max(4, round(_width * _scale))
+        _tex_render.resolution_y = max(4, round(_height * _scale))
+        _tex_scene.camera = _cam
+        _tex_render.filepath = _shot["output"]
+        bpy.ops.render.render(write_still=True)
+finally:
+    for _mname, _dc in _tex_orig_diffuse.items():
+        _m = bpy.data.materials.get(_mname)
+        if _m is not None:
+            _m.diffuse_color = _dc
+    _tex_scene.camera = _tex_orig_cam
+    _tex_render.engine = _tex_orig_engine
+    _tex_render.image_settings.color_mode = _tex_orig_color_mode
+    _tex_shading.color_type = _tex_orig_color_type
+    _tex_shading.light = _tex_orig_light
+    _tex_shading.background_type = _tex_orig_bg_type
+    _tex_shading.background_color = _tex_orig_bg_color
+    (_tex_render.resolution_x, _tex_render.resolution_y,
+     _tex_render.resolution_percentage, _tex_render.pixel_aspect_x,
+     _tex_render.pixel_aspect_y, _tex_render.filepath) = _tex_orig_frame
 `;
 }

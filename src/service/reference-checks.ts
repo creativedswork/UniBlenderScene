@@ -4,11 +4,13 @@ import { PNG } from "pngjs";
 import type { ImageBox, SceneNode } from "./store.js";
 
 export type ImagePoint = [number, number];
+export type ReferenceConsistency = "strict_euclidean" | "primary_anchored";
 type CheckTarget = { id: string; reference: string; nodeId: string; tolerance: number };
 export type ReferenceCheck = CheckTarget & (
   | { kind: "point"; landmarkId: string; target: ImagePoint }
   | { kind: "edge"; side: "left" | "right"; target: ImagePoint[] }
   | { kind: "box"; targetBox: ImageBox; objectName?: string }
+  | { kind: "silhouette"; targetPolygon: ImagePoint[]; objectName?: string }
 );
 type Sample = { point: ImagePoint; objectName: string };
 export type ReferenceCapture = {
@@ -16,6 +18,9 @@ export type ReferenceCapture = {
   camera?: string;
   samples: (Sample | null)[];
   actualBox?: ImageBox;
+  iou?: number;
+  actualPixels?: number;
+  targetPixels?: number;
   objectNames?: string[];
   reason?: string;
 };
@@ -25,7 +30,9 @@ export type ReferenceMeasurement = CheckTarget & {
   target: ImagePoint[];
   samples: (Sample | null)[];
   targetBox?: ImageBox;
+  targetPolygon?: ImagePoint[];
   actualBox?: ImageBox;
+  iou?: number;
   objectName?: string;
   objectNames?: string[];
   status: "passed" | "failed" | "unmeasurable";
@@ -38,6 +45,38 @@ function isValidBox(box: unknown): box is ImageBox {
   return Array.isArray(box) && box.length === 4 &&
     box.every(v => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1) &&
     box[0] < box[2] && box[1] < box[3];
+}
+
+function isValidPolygon(poly: unknown): poly is ImagePoint[] {
+  if (!Array.isArray(poly) || poly.length < 4 || poly.length > 32) return false;
+  for (const pt of poly) {
+    if (!Array.isArray(pt) || pt.length !== 2 ||
+        typeof pt[0] !== "number" || typeof pt[1] !== "number" ||
+        !Number.isFinite(pt[0]) || !Number.isFinite(pt[1]) ||
+        pt[0] < 0 || pt[0] > 1 || pt[1] < 0 || pt[1] > 1) {
+      return false;
+    }
+  }
+  let signedArea2 = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const [x0, y0] = poly[i]!;
+    const [x1, y1] = poly[(i + 1) % poly.length]!;
+    signedArea2 += x0 * y1 - x1 * y0;
+  }
+  return Math.abs(signedArea2) * 0.5 >= 0.0005;
+}
+
+export function applyConsistencyTolerances(
+  checks: ReferenceCheck[],
+  consistency?: ReferenceConsistency,
+): ReferenceCheck[] {
+  return checks.map((check) => {
+    const copy = structuredClone(check);
+    if (consistency === "primary_anchored" && copy.reference !== "reference") {
+      copy.tolerance = Math.min(1, Number((copy.tolerance * 1.5).toFixed(6)));
+    }
+    return copy;
+  });
 }
 
 const points = (check: ReferenceCheck): ImagePoint[] =>
@@ -64,6 +103,15 @@ export function freezeReferenceChecks(
     if (!check.id.trim() || !references.includes(check.reference) || !nodeIds.has(check.nodeId) ||
         !(check.tolerance > 0 && check.tolerance <= 1)) {
       throw new Error(`Reference check ${check.id} needs a paired reference, graph node, tolerance and normalized image coordinates.`);
+    }
+    if (check.kind === "silhouette") {
+      if (!isValidPolygon(check.targetPolygon)) {
+        throw new Error(`Reference silhouette ${check.id} needs a valid normalized targetPolygon with 4-32 vertices in [0, 1] and nonzero area.`);
+      }
+      if (check.objectName !== undefined && !check.objectName.trim()) {
+        throw new Error(`Reference silhouette ${check.id} objectName cannot be empty when provided.`);
+      }
+      continue;
     }
     if (check.kind === "box") {
       if (!isValidBox(check.targetBox)) {
@@ -102,6 +150,37 @@ result["referenceCaptures"] = _reference_checks.capture(_reference_json.loads(${
 export function measureReferenceChecks(checks: ReferenceCheck[], captures: ReferenceCapture[] = []): ReferenceMeasurement[] {
   return checks.map(check => {
     const capture = captures.find(item => item.id === check.id);
+    if (check.kind === "silhouette") {
+      const common = {
+        id: check.id,
+        kind: check.kind,
+        reference: check.reference,
+        nodeId: check.nodeId,
+        tolerance: check.tolerance,
+        camera: capture?.camera,
+        target: [] as ImagePoint[],
+        samples: [] as (Sample | null)[],
+        targetPolygon: check.targetPolygon,
+        ...(check.objectName ? { objectName: check.objectName } : {}),
+        ...(capture?.objectNames ? { objectNames: capture.objectNames } : {}),
+      };
+      if (capture?.reason || typeof capture?.iou !== "number" || !Number.isFinite(capture.iou)) {
+        return {
+          ...common,
+          status: "unmeasurable",
+          reason: capture?.reason ?? "Missing visible silhouette mask pixels from the current checkpoint.",
+        };
+      }
+      const iou = Math.max(0, Math.min(1, capture.iou));
+      const maxError = Number((1 - iou).toFixed(6));
+      return {
+        ...common,
+        ...(isValidBox(capture.actualBox) ? { actualBox: capture.actualBox } : {}),
+        iou,
+        status: maxError <= check.tolerance + 1e-9 ? "passed" : "failed",
+        maxError,
+      };
+    }
     if (check.kind === "box") {
       const common = {
         id: check.id,
@@ -206,6 +285,17 @@ export function referenceOverlay(bytes: Buffer, measurements: ReferenceMeasureme
     }
   };
   for (const measurement of measurements) {
+    if (measurement.kind === "silhouette" && measurement.targetPolygon?.length) {
+      if (measurement.actualBox) {
+        const boxColor = measurement.status === "passed" ? [255, 176, 41, 255] : [255, 68, 68, 255];
+        drawRect(measurement.actualBox, boxColor);
+      }
+      const poly = measurement.targetPolygon;
+      for (let i = 0; i < poly.length; i++) {
+        stroke(poly[i]!, poly[(i + 1) % poly.length]!, [42, 225, 255, 255], 0);
+      }
+      continue;
+    }
     if (measurement.kind === "box" && measurement.targetBox) {
       drawRect(measurement.targetBox, [42, 225, 255, 255]);
       if (measurement.actualBox) {

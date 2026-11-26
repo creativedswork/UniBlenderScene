@@ -115,6 +115,7 @@ const referenceCheck = z.object({
   z.object({ kind: z.literal("point"), landmarkId: z.string().trim().min(1).max(100), target: imagePoint }),
   z.object({ kind: z.literal("edge"), side: z.enum(["left", "right"]), target: z.array(imagePoint).min(2).max(16) }),
   z.object({ kind: z.literal("box"), targetBox: imageBox, objectName: z.string().trim().min(1).max(256).optional() }),
+  z.object({ kind: z.literal("silhouette"), targetPolygon: z.array(imagePoint).min(4).max(32), objectName: z.string().trim().min(1).max(256).optional() }),
 ]));
 const referenceEvidence = z.array(z.object({ reference: z.enum(REFERENCE_ASSETS), observation: z.string().min(1).max(4000) })).max(6);
 const referenceFile = z.object({
@@ -196,7 +197,8 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       criteria: z.array(criterion).min(1).max(12),
       graph: jsonOr(z.array(graphNode).min(1).max(500)),
       relations: jsonOr(z.array(relationNode).max(500)).optional().describe("Independent relation nodes linking graph objects by explicit roles. Bind criterionIds to stages that must verify the relation. Numeric tolerances/spacing use Blender world units. Support requires subject/support roles and axis=z; alignment compares center coordinates; spacing compares sorted center gaps on axis. Semantic covers unsupported visual constraints. Skill relations require an active exact spatial_score id/hash, minScore and numeric parameters. Existing numeric types automatically pin active spatial-support/alignment/spacing rewards. Read blender-spatial for scoring and bounded search. Omit for legacy plans. Also accepts a JSON-encoded string."),
-      assets: z.array(z.object({ nodeId: z.string().min(1), kind: z.enum(["object", "structure", "existing", "holon"]), reason: z.string().min(1).max(2000) })).max(500),
+      assets: z.array(z.object({ nodeId: z.string().min(1), kind: z.enum(["object", "prototype", "structure", "existing", "holon"]), reason: z.string().min(1).max(2000) })).max(500),
+      referenceConsistency: z.enum(["strict_euclidean", "primary_anchored"]).optional().describe("Required for multi-view reference reconstructions: strict_euclidean when all images are exact views of one rigid 3D space (CAD/multi-photo/game captures); primary_anchored when auxiliary AI concept/illustration views have perspective drift (primary view anchors 1:1 silhouette/box, auxiliary views scale tolerance by 1.5x or use pairedReference Camera-Zone Holons)."),
       holons: jsonOr(z.array(holonSpecSchema).min(1).max(64)).optional().describe("Optional open-world Holon decomposition binding group graph nodes to bounded 3D sub-regions, spatial ports and cropped reference patches. Also accepts a JSON-encoded string."),
       workflow: jsonOr(z.object({
         stages: z.array(z.object({ name: z.enum(["geometry", "composition", "materials", "lighting", "final"]),
@@ -204,7 +206,7 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
         compositionApproval: z.boolean().optional(),
       })).optional(),
       referenceAnchors: jsonOr(z.array(z.object({ id: z.string().min(1).max(80), description: z.string().min(1).max(2000), targetBox: imageBox })).min(2).max(8)).optional().describe("Camera/composition boxes in the stored primary reference only, even when appearance criteria target an auxiliary image. Also accepts a JSON-encoded string."),
-      referenceChecks: jsonOr(z.array(referenceCheck).max(48)).optional().describe("Frozen mask box, point, and visible edge checks per paired reference (reference through reference-6). Prefer kind=box (targetBox [left, top, right, bottom], optional objectName) to measure true visible object mask bounds without Empty landmarks. Points project a parented Empty with scene_landmark_id inside its parent mesh bounds. Edges measure the stated side of the node mask at increasing reference y values. The service gates composition and final acceptance. Also accepts a JSON-encoded string."),
+      referenceChecks: jsonOr(z.array(referenceCheck).max(48)).optional().describe("Frozen silhouette polygon IoU, mask box, point, and visible edge checks per paired reference (reference through reference-6). Multi-subject reconstructions require at least one kind=silhouette or kind=box per paired view. kind=silhouette measures 1 - IoU against targetPolygon (4-32 normalized [x,y] points) to verify slopes, spires and contours right from geometry stage; kind=box measures [left, top, right, bottom]; points freeze parented Empty matrix_local after geometry. Also accepts a JSON-encoded string."),
       steps: z.array(z.string().min(1).max(3000)).min(1).max(8),
       visualThreshold: z.number().min(0).max(100).default(85),
     }, annotations: write,
@@ -218,8 +220,8 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
     }, annotations: write,
   }, ({ sceneId, ...review }) => guarded(() => result(store.reviewGraph(sceneId, review))));
   server.registerTool("scene_asset_strategy", {
-    title: "Record single-object provider result",
-    description: "Required before geometry mutation for every object asset. Discover applicable 3D generation capabilities in both connected tools and the host Skill catalog, including Skills that expose CLI APIs without MCP tools. Read candidate Skills for the single-object subtask. Record provider IDs (tool IDs or skill:<name>), task ID and downloaded local GLB. Empty providers requires discovery.tools and discovery.skills evidence describing both inventories checked and their results; missing discovery, pending approval or provider failure does not permit Blender fallback. Provider selection and credentials stay with the host.",
+    title: "Record object or prototype provider result",
+    description: "Required before geometry mutation for every object or prototype asset. Discover applicable 3D generation capabilities in both connected tools and the host Skill catalog, including Skills that expose CLI APIs without MCP tools. Read candidate Skills for the single-object subtask. Record provider IDs (tool IDs or skill:<name>), task ID and downloaded local GLB. For kind=prototype, generate one clean discrete prototype GLB and instantiate it via Collection Instances without mixing procedural bmesh patches. Empty providers requires discovery.tools and discovery.skills evidence describing both inventories checked and their results; missing discovery, pending approval or provider failure does not permit Blender fallback. Provider selection and credentials stay with the host.",
     inputSchema: { ...idSchema, nodeId: z.string().min(1), providers: z.array(z.string().min(1)).max(100), evidence: z.string().min(1).max(4000),
       discovery: z.object({ tools: z.string().trim().min(1).max(4000), skills: z.string().trim().min(1).max(4000) }).optional(),
       provider: z.string().min(1).optional(), taskId: z.string().min(1).optional(), artifactPath: z.string().min(1).optional() }, annotations: write,
@@ -328,9 +330,10 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       const evidence = store.referenceAlignmentEvidence(scene, reference);
       if (!evidence) throw new Error("Reference-check evidence is unavailable for the selected checkpoint and view.");
       const refBytes = evidence.referenceFile ? await readFile(store.path(scene, evidence.referenceFile)).catch(() => undefined) : undefined;
-      const overlay = referenceOverlay(await readFile(store.path(scene, evidence.file)), evidence.measurements, refBytes);
+      const renderSourceFile = evidence.texturedFile ?? evidence.file;
+      const overlay = referenceOverlay(await readFile(store.path(scene, renderSourceFile)), evidence.measurements, refBytes);
       output.content.push(
-        { type: "text", text: `Alignment for ${reference} (45% reference blended under 55% render). Cyan marks the frozen target; amber (passed) or red (failed) marks the Blender mask measurement.` },
+        { type: "text", text: `Alignment for ${reference} (45% reference blended under 55% ${evidence.texturedFile ? "textured " : ""}render). Cyan marks the frozen target; amber (passed) or red (failed) marks the Blender mask measurement.` },
         { type: "image", mimeType: "image/png", data: overlay.toString("base64") },
       );
       return output;
@@ -370,7 +373,7 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   }));
   server.registerTool("scene_review", {
     title: "Review scene evidence",
-    description: "Review the latest Blender render against the current-stage checklist and visible reference evidence. Final reviews cover all global criteria. Set matches for each reference using the current phase's visible requirements. Failed criteria need a reason, correction and rerender acceptance check. In composition and final, also submit box alignment and read service measurements. An unmet staged review returns workflowState.pendingDecision with issues and the next phase. Present both options and wait for the user.",
+    description: "Review the latest Blender render against the current-stage checklist and visible reference evidence. Final reviews cover all global criteria. Set matches for each reference using the current phase's visible requirements. Failed criteria need a reason, correction and rerender acceptance check. Reference check measurements and textured 45% alignment overlays run right from geometry (gating coarse primary silhouette/box contours in geometry and full tolerances across all views in composition and final). In composition and final, also submit box alignment. An unmet staged review returns workflowState.pendingDecision with issues and the next phase. Present both options and wait for the user.",
     inputSchema: {
       ...idSchema, iteration: z.number().int().min(1),
       inspectionId: z.string().min(1),

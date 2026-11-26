@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { PNG } from "pngjs";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -1277,3 +1277,436 @@ peak.matrix_world = world_mat
     blendedOverlayCornerRgb: [cr, cg, cb],
   };
 }
+
+export async function testReferenceReconstructionV3Pipeline(
+  call: CallFn,
+  poll: PollFn,
+  blenderClient: BlenderClient,
+  root: string,
+): Promise<Record<string, unknown>> {
+  const scratchDir = join(root, "v3-glb-fixtures");
+  await mkdir(scratchDir, { recursive: true });
+  const srcCastleGlb = join(scratchDir, "castle_hero.glb");
+  const srcTreeGlb = join(scratchDir, "tree_proto.glb");
+
+  // Generate 2 real Khronos GLB 2.0 assets via Blender (warm-sandstone castle + emerald-green tree prototype)
+  await blenderClient.execute(`
+import bpy
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
+castle = bpy.context.active_object
+castle.name = "HeroCastleMesh"
+mat_c = bpy.data.materials.new("SandstoneMat")
+mat_c.use_nodes = True
+bsdf_c = mat_c.node_tree.nodes.get("Principled BSDF")
+if bsdf_c:
+    bsdf_c.inputs["Base Color"].default_value = (0.92, 0.55, 0.18, 1.0)
+mat_c.diffuse_color = (0.92, 0.55, 0.18, 1.0)
+castle.data.materials.append(mat_c)
+bpy.ops.export_scene.gltf(filepath=${JSON.stringify(srcCastleGlb)}, export_format="GLB", use_selection=False)
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.mesh.primitive_cone_add(vertices=8, radius1=0.45, depth=1.6, location=(0.0, 0.0, 0.8))
+tree = bpy.context.active_object
+tree.name = "ConiferProtoMesh"
+mat_t = bpy.data.materials.new("FoliageMat")
+mat_t.use_nodes = True
+bsdf_t = mat_t.node_tree.nodes.get("Principled BSDF")
+if bsdf_t:
+    bsdf_t.inputs["Base Color"].default_value = (0.12, 0.78, 0.25, 1.0)
+mat_t.diffuse_color = (0.12, 0.78, 0.25, 1.0)
+tree.data.materials.append(mat_t)
+bpy.ops.export_scene.gltf(filepath=${JSON.stringify(srcTreeGlb)}, export_format="GLB", use_selection=False)
+result = {"ok": True}
+`);
+
+  const refDir = join(root, "v3-refs");
+  await mkdir(refDir, { recursive: true });
+  const ref1Path = join(refDir, "meadow-main.png");
+  const ref2Path = join(refDir, "meadow-side.png");
+  const makeRefPng = (r: number, g: number, b: number): Buffer => {
+    const png = new PNG({ width: 160, height: 120 });
+    for (let i = 0; i < 160 * 120 * 4; i += 4) {
+      png.data[i] = r; png.data[i + 1] = g; png.data[i + 2] = b; png.data[i + 3] = 255;
+    }
+    return PNG.sync.write(png);
+  };
+  await writeFile(ref1Path, makeRefPng(40, 80, 180));
+  await writeFile(ref2Path, makeRefPng(50, 90, 170));
+
+  const created = await call("scene_create", {
+    prompt: "实现如图所示的场景",
+    references: [
+      { local_path: ref1Path, attachmentNumber: 1, label: "Primary diagonal slope & castle" },
+      { local_path: ref2Path, attachmentNumber: 2, label: "Side concept view" },
+    ],
+  });
+  assert.equal(created.isError, undefined, JSON.stringify(created.content));
+  const sceneInit = await poll(created.structuredContent!.id as string);
+  const sceneId = sceneInit.id as string;
+
+  const runsDir = join(root, ".canova/runs", sceneId, "artifacts");
+  await mkdir(runsDir, { recursive: true });
+  const castleGlb = join(runsDir, "castle_hero.glb");
+  const treeGlb = join(runsDir, "tree_proto.glb");
+  await writeFile(castleGlb, await readFile(srcCastleGlb));
+  await writeFile(treeGlb, await readFile(srcTreeGlb));
+
+  const planRes = await call("scene_plan", {
+    sceneId,
+    summary: "Diagonal slope terrain, hero castle GLB, and Collection Instance conifer prototype scatter",
+    criteria: [{ id: "meadow_fid", description: "Slope silhouette, castle, and scattered trees match references", severity: "blocker" }],
+    steps: ["Import castle & tree prototype GLBs, sculpt diagonal slope in geometry, refine camera in composition"],
+    visualThreshold: 80,
+    referenceConsistency: "primary_anchored",
+    referenceAnchors: [
+      { id: "slope_anc", description: "Diagonal meadow slope", targetBox: [0.0, 0.25, 1.0, 1.0] },
+      { id: "castle_anc", description: "Castle on upper ridge", targetBox: [0.35, 0.20, 0.65, 0.60] },
+    ],
+    referenceChecks: [
+      {
+        id: "terrain_slope_sil",
+        kind: "silhouette",
+        reference: "reference",
+        nodeId: "terrain",
+        targetPolygon: [[0.0, 0.25], [1.0, 0.75], [1.0, 1.0], [0.0, 1.0]],
+        tolerance: 0.22,
+      },
+      {
+        id: "castle_spire_pt",
+        kind: "point",
+        reference: "reference",
+        nodeId: "castle",
+        landmarkId: "castle_spire",
+        target: [0.50, 0.30],
+        tolerance: 0.08,
+      },
+      {
+        id: "castle_side_box",
+        kind: "box",
+        reference: "reference-2",
+        nodeId: "castle",
+        targetBox: [0.35, 0.25, 0.65, 0.65],
+        tolerance: 0.08, // raw 0.08 < 0.10 error, scaled to 0.12 under primary_anchored so 0.10 <= 0.12 passes!
+      },
+    ],
+    graph: [
+      { id: "terrain", label: "Meadow Slope", kind: "object", parentId: null, blenderObjectNames: ["Meadow_Terrain"], description: "Continuous hillside", sceneRole: "terrain" },
+      { id: "castle", label: "Hero Castle", kind: "object", parentId: null, blenderObjectNames: ["Castle_Root"], description: "Hero castle", sceneRole: "subject" },
+      { id: "trees", label: "Conifer Scatter", kind: "object", parentId: null, blenderObjectNames: ["Tree_Inst_0", "Tree_Inst_1"], description: "Scattered conifer prototypes", sceneRole: "scatter_layer" },
+    ],
+    assets: [
+      { nodeId: "terrain", kind: "structure", reason: "Continuous hillside terrain mesh" },
+      { nodeId: "castle", kind: "object", reason: "Hero castle GLB" },
+      { nodeId: "trees", kind: "prototype", reason: "Repeated conifer tree prototype GLB" },
+    ],
+    workflow: {
+      stages: [
+        { name: "geometry", criterionIds: ["meadow_fid"], budget: 3 },
+        { name: "composition", criterionIds: ["meadow_fid"], budget: 3 },
+        { name: "final", criterionIds: ["meadow_fid"], budget: 2 },
+      ],
+    },
+  });
+  assert.equal(planRes.isError, undefined, JSON.stringify(planRes.content));
+
+  const planRev = await call("scene_plan_review", {
+    sceneId,
+    checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "Checked" })),
+    referenceEvidence: [
+      { reference: "reference", observation: "Diagonal slope from y=0.25 left to y=0.75 right" },
+      { reference: "reference-2", observation: "Side view of castle" },
+    ],
+  });
+  assert.equal(planRev.isError, undefined, JSON.stringify(planRev.content));
+
+  const castleStratRes = await call("scene_asset_strategy", {
+    sceneId,
+    nodeId: "castle",
+    providers: ["local-fixture"],
+    provider: "local-fixture",
+    taskId: "task_castle_v3",
+    artifactPath: castleGlb,
+    evidence: "Castle fixture GLB",
+  });
+  assert.equal(castleStratRes.isError, undefined, JSON.stringify(castleStratRes.content));
+  const treeStratRes = await call("scene_asset_strategy", {
+    sceneId,
+    nodeId: "trees",
+    providers: ["local-fixture"],
+    provider: "local-fixture",
+    taskId: "task_tree_v3",
+    artifactPath: treeGlb,
+    evidence: "Tree prototype fixture GLB",
+  });
+  assert.equal(treeStratRes.isError, undefined, JSON.stringify(treeStratRes.content));
+
+  const afterStrat = await poll(sceneId);
+  const castleSha = afterStrat.assetStrategies.find((s: any) => s.nodeId === "castle").sha256 as string;
+  const treeSha = afterStrat.assetStrategies.find((s: any) => s.nodeId === "trees").sha256 as string;
+
+  // 1. Test Provider GLB Mesh Purity Guard: stuffing an extra bmesh cone under castle MUST fail!
+  await call("scene_edit", {
+    sceneId,
+    code: `
+import math, bpy
+scene = bpy.context.scene
+scene.render.resolution_x = 160
+scene.render.resolution_y = 120
+for obj in list(bpy.data.objects):
+    bpy.data.objects.remove(obj, do_unlink=True)
+
+bpy.ops.import_scene.gltf(filepath=${JSON.stringify(castleGlb)})
+castle_objs = [o for o in scene.objects if o.type == "MESH"]
+castle_mesh = castle_objs[0]
+castle_mesh.name = "Castle_Root"
+castle_mesh["scene_node_id"] = "castle"
+castle_mesh["provider_task_id"] = "task_castle_v3"
+castle_mesh["provider_asset_sha256"] = ${JSON.stringify(castleSha)}
+
+# Illegally stuff a procedural cone onto the same provider-backed castle node!
+bpy.ops.mesh.primitive_cone_add(radius1=0.4, depth=1.0, location=(0, 0, 1.5))
+patch = bpy.context.active_object
+patch.parent = castle_mesh
+patch["scene_node_id"] = "castle"
+patch["provider_task_id"] = "task_castle_v3"
+patch["provider_asset_sha256"] = ${JSON.stringify(castleSha)}
+
+# Prototype collection for trees
+proto_col = bpy.data.collections.new("Tree_Proto_Col")
+before_set = set(bpy.data.objects)
+bpy.ops.import_scene.gltf(filepath=${JSON.stringify(treeGlb)})
+imported_tree = [o for o in set(bpy.data.objects) - before_set]
+for o in imported_tree:
+    for c in list(o.users_collection):
+        c.objects.unlink(o)
+    proto_col.objects.link(o)
+    o["scene_node_id"] = "trees"
+    o["provider_task_id"] = "task_tree_v3"
+    o["provider_asset_sha256"] = ${JSON.stringify(treeSha)}
+inst = bpy.data.objects.new("Tree_Inst_0", None)
+inst.instance_type = "COLLECTION"
+inst.instance_collection = proto_col
+inst["scene_node_id"] = "trees"
+scene.collection.objects.link(inst)
+
+for idx in (1, 2):
+    cd = bpy.data.cameras.new(f"Reference Camera {idx}")
+    cam = bpy.data.objects.new(cd.name, cd)
+    cam.location = (0, -10, 2)
+    cam.rotation_euler = (math.pi / 2, 0, 0)
+    scene.collection.objects.link(cam)
+scene.camera = bpy.data.objects["Reference Camera 1"]
+`,
+  });
+  const purityFailed = await poll(sceneId, "failed");
+  assert.match(purityFailed.job.error, /Provider asset purity violation on castle/);
+  assert.equal(purityFailed.iteration, 0, "Purity violation must roll back without advancing iteration");
+
+  // 2. Build pure castle + prototype Collection Instance trees, but FLAT low terrain in geometry -> coarse silhouette IoU must block geometry exit!
+  const buildSceneCode = (diagonalSlope: boolean) => `
+import math, bpy, bmesh
+scene = bpy.context.scene
+scene.render.resolution_x = 160
+scene.render.resolution_y = 120
+scene.cycles.samples = 4
+for obj in list(bpy.data.objects):
+    bpy.data.objects.remove(obj, do_unlink=True)
+for col in list(bpy.data.collections):
+    bpy.data.collections.remove(col)
+
+# Ortho Reference Camera 1 & 2 for exact deterministic normalized projection:
+# Ortho width = 10.0 (X in [-5, 5]), height = 7.5 (Z in [-3.75, 3.75]) looking along +Y from Y = -10
+cam1_data = bpy.data.cameras.new("Reference Camera 1")
+cam1_data.type = "ORTHO"
+cam1_data.ortho_scale = 10.0
+cam1 = bpy.data.objects.new("Reference Camera 1", cam1_data)
+cam1.location = (0.0, -10.0, 0.0)
+cam1.rotation_euler = (math.pi / 2.0, 0.0, 0.0)
+scene.collection.objects.link(cam1)
+
+cam2_data = bpy.data.cameras.new("Reference Camera 2")
+cam2_data.type = "ORTHO"
+cam2_data.ortho_scale = 10.0
+cam2 = bpy.data.objects.new("Reference Camera 2", cam2_data)
+cam2.location = (10.0, 0.0, 0.0)
+cam2.rotation_euler = (math.pi / 2.0, 0.0, math.pi / 2.0)
+scene.collection.objects.link(cam2)
+scene.camera = cam1
+
+# Terrain quad at Y = 2.0 (behind castle at Y = 0.0):
+# Normalized screen y=0 -> Z=+3.75, y=1 -> Z=-3.75; y=0.25 -> Z=+1.875, y=0.75 -> Z=-1.875, y=0.90 -> Z=-3.0
+tm = bpy.data.meshes.new("Meadow_Terrain_Mesh")
+bm = bmesh.new()
+z_left = 1.875 if ${diagonalSlope ? "True" : "False"} else -2.8
+z_right = -1.875 if ${diagonalSlope ? "True" : "False"} else -2.8
+v0 = bm.verts.new((-5.0, 2.0, -3.75))
+v1 = bm.verts.new((5.0, 2.0, -3.75))
+v2 = bm.verts.new((5.0, 2.0, z_right))
+v3 = bm.verts.new((-5.0, 2.0, z_left))
+bm.faces.new((v0, v1, v2, v3))
+bm.to_mesh(tm)
+bm.free()
+terrain_obj = bpy.data.objects.new("Meadow_Terrain", tm)
+terrain_obj["scene_node_id"] = "terrain"
+tmat = bpy.data.materials.new("MeadowGreen")
+tmat.use_nodes = True
+tbsdf = tmat.node_tree.nodes.get("Principled BSDF")
+if tbsdf:
+    tbsdf.inputs["Base Color"].default_value = (0.28, 0.72, 0.22, 1.0)
+tmat.diffuse_color = (0.28, 0.72, 0.22, 1.0)
+tm.materials.append(tmat)
+scene.collection.objects.link(terrain_obj)
+
+# Import Hero Castle GLB at X=0, Y=0, Z in [-0.375, 2.25] -> screen box [0.35, 0.20, 0.65, 0.55]
+before_c = set(bpy.data.objects)
+bpy.ops.import_scene.gltf(filepath=${JSON.stringify(castleGlb)})
+new_c = list(set(bpy.data.objects) - before_c)
+c_meshes = [o for o in new_c if o.type == "MESH"]
+castle_obj = c_meshes[0]
+for o in new_c:
+    if o != castle_obj:
+        if castle_obj.parent == o:
+            castle_obj.parent = None
+        bpy.data.objects.remove(o, do_unlink=True)
+castle_obj.name = "Castle_Root"
+castle_obj.location = (0.0, 0.0, 0.9375)
+castle_obj.rotation_mode = "XYZ"
+castle_obj.rotation_euler = (0.0, 0.0, 0.0)
+castle_obj.scale = (3.0, 3.0, 2.625)
+castle_obj["scene_node_id"] = "castle"
+castle_obj["provider_task_id"] = "task_castle_v3"
+castle_obj["provider_asset_sha256"] = ${JSON.stringify(castleSha)}
+
+# Parented landmark Empty at normalized [0.50, 0.30] -> world (0.0, -1.5, 1.5) = local (0.0, -0.5, 0.214286)
+spire = bpy.data.objects.new("Landmark_Spire", None)
+scene.collection.objects.link(spire)
+spire.parent = castle_obj
+spire.location = (0.0, -0.5, (1.5 - 0.9375) / 2.625)
+spire["scene_node_id"] = "castle"
+spire["scene_landmark_id"] = "castle_spire"
+
+# Prototype Collection Instance scatter for trees
+proto_col = bpy.data.collections.new("Conifer_Proto")
+before_t = set(bpy.data.objects)
+bpy.ops.import_scene.gltf(filepath=${JSON.stringify(treeGlb)})
+new_t = list(set(bpy.data.objects) - before_t)
+for o in new_t:
+    for c in list(o.users_collection):
+        c.objects.unlink(o)
+    proto_col.objects.link(o)
+    o["scene_node_id"] = "trees"
+    o["provider_task_id"] = "task_tree_v3"
+    o["provider_asset_sha256"] = ${JSON.stringify(treeSha)}
+
+for idx, xpos in enumerate((-3.8, 3.8)):
+    inst = bpy.data.objects.new(f"Tree_Inst_{idx}", None)
+    inst.instance_type = "COLLECTION"
+    inst.instance_collection = proto_col
+    inst.location = (xpos, -0.5, -2.5)
+    inst["scene_node_id"] = "trees"
+    scene.collection.objects.link(inst)
+`;
+
+  await call("scene_edit", { sceneId, code: buildSceneCode(false) });
+  const geomFlat = await poll(sceneId);
+  const flatMeas = geomFlat.inspection.summary.referenceMeasurements as any[];
+  const flatSil = flatMeas.find((m) => m.id === "terrain_slope_sil")!;
+  assert.ok(flatSil.iou < 0.30, `Flat strip IoU (${flatSil.iou}) must be low against diagonal slope polygon`);
+  assert.equal(flatSil.status, "failed");
+
+  // Verify full-color textured 45% alignment overlay in geometry (NOT grayscale BW!)
+  const alignRes = await call("scene_get", { sceneId, images: "alignment", referenceName: "reference" });
+  assert.equal(alignRes.isError, undefined, JSON.stringify(alignRes.content));
+  const alignText = alignRes.content.find((c) => c.type === "text" && c.text.includes("textured render"));
+  assert.ok(alignText, "Alignment overlay in geometry must use the full-color textured render");
+  const alignImg = alignRes.content.find((c): c is Extract<typeof c, { type: "image" }> => c.type === "image")!;
+  const alignPng = PNG.sync.read(Buffer.from(alignImg.data, "base64"));
+  // Sample center of sandstone castle at (col=80, row=48): castle has warm orange (R > B), ref has blue (B > R), textured render preserves distinct R vs G!
+  const cIdx = (48 * alignPng.width + 80) * 4;
+  assert.notEqual(alignPng.data[cIdx], alignPng.data[cIdx + 1], "Textured alignment overlay must preserve RGB material colors");
+
+  // Submitting geometry review with flat slope MUST block exit from geometry!
+  await call("scene_review", {
+    sceneId,
+    iteration: 1,
+    inspectionId: geomFlat.inspection.id,
+    criteria: [{ id: "meadow_fid", passed: true, evidence: "Initial blockout" }],
+    referenceEvidence: [
+      { reference: "reference", observation: "Slope too flat", matches: true },
+      { reference: "reference-2", observation: "Side castle visible", matches: true },
+    ],
+    observations: [{
+      criterionId: "meadow_fid", nodeId: "terrain", referenceView: "reference",
+      target: "Diagonal slope", actual: "Flat low strip", evidence: "Alignment overlay", sceneEvidence: `IoU=${flatSil.iou}`,
+    }],
+    visualScore: 85,
+    regressions: [],
+    repairable: true,
+    nextAction: "Sculpt terrain into diagonal left-to-right slope while in geometry",
+  });
+  const geomBlocked = await poll(sceneId);
+  assert.equal(geomBlocked.stage, "awaiting_review", "Coarse silhouette mismatch must block geometry exit");
+  assert.ok(geomBlocked.remainingGaps.includes("reference_check:terrain_slope_sil"));
+
+  await call("scene_review_decision", {
+    sceneId,
+    approved: false,
+    reviewId: geomBlocked.workflowState.pendingDecision.reviewId,
+    feedback: "Fix diagonal terrain slope in geometry",
+  });
+
+  // 3. Rebuild diagonal slope in geometry -> silhouette IoU passes and advances to composition!
+  await call("scene_edit", { sceneId, code: buildSceneCode(true) });
+  const geomDiag = await poll(sceneId);
+  const diagMeas = geomDiag.inspection.summary.referenceMeasurements as any[];
+  // Note: castle sits in front of part of the slope at x in [-1.5, 1.5], y in [0.20, 0.55], so visible terrain silhouette IoU is ~0.88!
+  const diagSil = diagMeas.find((m) => m.id === "terrain_slope_sil")!;
+  assert.ok(diagSil.iou >= 0.78, `Diagonal slope IoU (${diagSil.iou}) must pass silhouette tolerance`);
+  assert.equal(diagSil.status, "passed");
+  assert.equal(diagMeas.find((m) => m.id === "castle_spire_pt")!.status, "passed");
+  assert.equal(diagMeas.find((m) => m.id === "castle_side_box")!.status, "passed");
+
+  await call("scene_review", {
+    sceneId,
+    iteration: 2,
+    inspectionId: geomDiag.inspection.id,
+    criteria: [{ id: "meadow_fid", passed: true, evidence: "Diagonal slope and castle silhouette aligned" }],
+    referenceEvidence: [
+      { reference: "reference", observation: "Diagonal slope aligned", matches: true },
+      { reference: "reference-2", observation: "Side castle aligned", matches: true },
+    ],
+    observations: [{
+      criterionId: "meadow_fid", nodeId: "terrain", referenceView: "reference",
+      target: "Diagonal slope", actual: "Aligned", evidence: "Alignment overlay", sceneEvidence: `IoU=${diagSil.iou}`,
+    }],
+    visualScore: 90,
+    regressions: [],
+    repairable: false,
+    nextAction: "Advance to composition",
+  });
+  const inComp = await poll(sceneId);
+  assert.equal(inComp.workflowState.phase, "composition", "Passing geometry review must advance to composition");
+
+  // 4. In composition, attempting to grid-search / shift Landmark_Spire Empty inside Castle bounds MUST fail and roll back!
+  await call("scene_edit", {
+    sceneId,
+    code: `
+import bpy
+bpy.data.objects["Landmark_Spire"].location.x += 0.25
+`,
+  });
+  const emptyTamperFailed = await poll(sceneId, "failed");
+  assert.match(emptyTamperFailed.job.error, /Stage scope violation: composition changed frozen landmark Empty matrix_local/);
+  assert.equal(emptyTamperFailed.iteration, 2, "Landmark matrix_local tamper must roll back without advancing iteration");
+
+  return {
+    sceneId,
+    flatSlopeIou: flatSil.iou,
+    diagonalSlopeIou: diagSil.iou,
+    purityGuardVerified: true,
+    texturedOverlayVerified: true,
+    landmarkMatrixLocalFreezeVerified: true,
+  };
+}
+

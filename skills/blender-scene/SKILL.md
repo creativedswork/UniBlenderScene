@@ -127,16 +127,22 @@ evidence through the service or report that it is not ready.
    not alternative compositions. Record uncertain or conflicting relationships
    in the plan instead of moving objects only to fit the primary image.
    Declare every non-group graph node in `assets`: `object` for standalone
-   furniture, devices, characters and props; `structure` only for room surfaces
-   and simple geometric primitives; `existing` for an inspected asset already
-   in this scene. Single-object modeling MUST use an applicable host 3D API
-   Provider when available. Discovery must inspect both connected tools and the
-   host's available Skills, including CLI-backed Providers without MCP tools.
-   Blender modeling is the fallback only when both inventories establish that
-   no applicable Provider exists. Pending cost approval or a failed Provider call
-   does not permit fallback. Read [asset workflow](references/assets.md) before
-   geometry and follow the selected Provider's instructions. The service records
-   evidence and local artifacts; it bundles no Provider or credentials.
+   furniture, architecture, devices, characters and props; `prototype` for
+   repeated or scattered discrete 3D assets (such as trees, rocks, lamps,
+   modular towers or foliage clusters) instantiated from a shared prototype
+   collection via `instance_type = "COLLECTION"`; `structure` only for
+   continuous scene surfaces (`sceneRole` set to `terrain`,
+   `background_envelope`, or `volume_effect`) or non-standalone `part` surfaces;
+   `existing` for an inspected asset already in this scene. Both `object` and
+   `prototype` modeling MUST use an applicable host 3D API Provider when
+   available, and Provider-backed nodes must never mix hand-crafted `bmesh`
+   patches with the imported GLB. Discovery must inspect both connected tools
+   and the host's available Skills, including CLI-backed Providers without MCP
+   tools. Blender modeling is the fallback only when both inventories establish
+   that no applicable Provider exists. Pending cost approval or a failed
+   Provider call does not permit fallback. Read [asset workflow](references/assets.md)
+   before geometry and follow the selected Provider's instructions. The service
+   records evidence and local artifacts; it bundles no Provider or credentials.
 4. For a visually detailed scene, read [production knowledge](references/production-knowledge.md)
    and [scene craft](references/scene-craft.md) before planning. Co-load the
    top-level [Scenario Blender expert](../scenario-blender-expert/SKILL.md) and
@@ -159,14 +165,19 @@ evidence through the service or report that it is not ready.
    targets from the original image, including when creating a scene from a
    previous checkpoint. Camera distance and subject size in the frame are
    separate targets. Change a target only if the user requests that visible
-   departure, and record the departure in the plan.    For reconstruction
-   with identifiable subjects, bounding boxes, landmarks or silhouette edges, follow
-   [reference checks](references/reference-checks.md) to bind `kind: "box"` mask
-   checks (preferred across primary and auxiliary views), parent-locked `point`
-   landmarks, and `edge` checks to the paired cameras and Scene Graph before
-   freezing `referenceChecks`. Never unparent or raycast-snap `Empty` landmarks
-   to arbitrary surfaces—move and scale the actual 3D geometry so its rendered
-   mask aligns with the reference.
+   departure, and record the departure in the plan. For multi-view
+   reconstructions, set `referenceConsistency` to `"strict_euclidean"` when all
+   views are exact captures of one rigid 3D space, or `"primary_anchored"` when
+   auxiliary concept/illustration views have perspective drift (anchoring image
+   1 strictly while scaling auxiliary tolerances by 1.5x or delegating close-up
+   views to `pairedReference` Camera-Zone Holons). Follow
+   [reference checks](references/reference-checks.md) to bind at least one
+   `kind: "silhouette"` polygon IoU check or `kind: "box"` mask check per
+   paired view, plus optional parent-locked `point` landmarks and `edge`
+   checks, before freezing `referenceChecks`. Never unparent, raycast-snap, or
+   grid-search `Empty` landmarks inside a parent bounding box—their local
+   transform (`matrix_local`) is frozen after `geometry`, so move, rotate, or
+   reshape the actual 3D geometry to match the reference.
    When auxiliary views are supplied, include observable spatial criteria for
    their shared objects and planes. Verify these using object transforms and the orbitable
    scene as well as the primary render. Verify GLB loading
@@ -248,13 +259,16 @@ evidence through the service or report that it is not ready.
    `referenceAlignment` box. The service computes the largest edge displacement
    and does not complete the request when it exceeds 8% of the frame. Measure
    from the actual render; do not infer boxes from scene coordinates. The visual
-   score is your judgment. For frozen `referenceChecks`, read the current
-   `inspection.summary.referenceMeasurements`. Inspect `images: "alignment"`
-   for a discrepant paired view when it helps locate a repair. Cite the failed
-   measurement and the corresponding Blender object in your correction.
-   Recheck the same measurements and previously passing views after editing.
-   Failed or unmeasurable reference checks block a passing composition or final
-   review regardless of the visual score.
+   score is your judgment. Starting in `geometry` as well as `composition` and
+   `final`, read `inspection.summary.referenceMeasurements` and inspect
+   `images: "alignment"` (45% original reference blended under 55% full-color
+   textured render) to verify silhouette shape, terrain slope, GLB front/back
+   yaw, and camera framing while mesh topology is still editable in `geometry`.
+   Cite the failed measurement and the corresponding Blender object in your
+   correction. Recheck the same measurements and previously passing views after
+   editing. Coarse primary `silhouette` and `box` failures gate `geometry`
+   exit, and any failed or unmeasurable check blocks `composition` or `final`
+   regardless of the visual score.
    Submit one `referenceEvidence` observation per supplied reference, keyed by
    its stored asset name. In every phase, compare the original and paired
    render at the same framing. Set `matches` to false for a significant

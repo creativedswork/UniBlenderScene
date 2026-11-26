@@ -97,17 +97,25 @@ def _volume_only(obj):
 
 def _prepare_mask(scene, node_ids, graph):
     palette = {}
+    scene_obj_ptrs = {obj.as_pointer() for obj in scene.objects}
     for obj in scene.objects:
         if obj.type == "MESH" and _volume_only(obj):
             obj.hide_render = True
-        if not obj.hide_render and obj.type in {"MESH", "CURVE", "SURFACE", "FONT", "META"} and _belongs(obj, node_ids, graph):
+        is_renderable = obj.type in {"MESH", "CURVE", "SURFACE", "FONT", "META"}
+        is_col_inst = obj.type == "EMPTY" and obj.instance_type == "COLLECTION" and obj.instance_collection is not None
+        if not obj.hide_render and (is_renderable or is_col_inst) and _belongs(obj, node_ids, graph):
             index = len(palette) + 1
             if index >= 4095:
                 raise ValueError("Too many mapped objects for the visibility mask.")
             palette[index] = obj
         else:
             index = 4095
-        obj.color = ((index >> 8) / 15, ((index >> 4) & 15) / 15, (index & 15) / 15, 1)
+        rgba = ((index >> 8) / 15, ((index >> 4) & 15) / 15, (index & 15) / 15, 1)
+        obj.color = rgba
+        if is_col_inst:
+            for proto in obj.instance_collection.all_objects:
+                if proto.as_pointer() not in scene_obj_ptrs:
+                    proto.color = rgba
 
     scene.render.engine = "BLENDER_WORKBENCH"
     scene.render.use_compositing = False
@@ -145,12 +153,15 @@ def _mask_pixels(scene, path):
         bpy.data.images.remove(image)
 
 
-def _scan_object_boxes(width, height, pixels):
+def _scan_code_grid(width, height, pixels):
+    codes = array("H", [0]) * (width * height)
     boxes = {}
+    counts = {}
     row_stride = width * 4
     for img_row in range(height):
         top_row = height - 1 - img_row
         base = img_row * row_stride
+        top_base = top_row * width
         for col in range(width):
             idx = base + col * 4
             if pixels[idx + 3] < 0.5:
@@ -161,6 +172,8 @@ def _scan_object_boxes(width, height, pixels):
             code = r * 256 + g * 16 + b
             if code >= 4095 or code <= 0:
                 continue
+            codes[top_base + col] = code
+            counts[code] = counts.get(code, 0) + 1
             cur = boxes.get(code)
             if cur is None:
                 boxes[code] = [col, top_row, col, top_row]
@@ -173,15 +186,87 @@ def _scan_object_boxes(width, height, pixels):
                     cur[2] = col
                 if top_row > cur[3]:
                     cur[3] = top_row
-    return boxes
+    return codes, boxes, counts
+
+
+def _measure_silhouette_iou(width, height, codes, object_boxes, code_counts, allowed_codes, polygon):
+    pts = [(float(p[0]) * width, float(p[1]) * height) for p in polygon]
+    n = len(pts)
+    edges = []
+    min_y = height
+    max_y = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        if y0 == y1:
+            continue
+        if y0 < y1:
+            edges.append((y0, y1, x0, (x1 - x0) / (y1 - y0)))
+            if y0 < min_y:
+                min_y = y0
+            if y1 > max_y:
+                max_y = y1
+        else:
+            edges.append((y1, y0, x1, (x0 - x1) / (y0 - y1)))
+            if y1 < min_y:
+                min_y = y1
+            if y0 > max_y:
+                max_y = y0
+
+    row_start = max(0, int(math.floor(min_y)))
+    row_end = min(height, int(math.ceil(max_y)) + 1)
+    target_pixels = 0
+    intersection = 0
+    for row in range(row_start, row_end):
+        py = row + 0.5
+        xs = [x0 + (py - y0) * inv_slope for (y0, y1, x0, inv_slope) in edges if y0 <= py < y1]
+        if len(xs) < 2:
+            continue
+        xs.sort()
+        row_base = row * width
+        for k in range(0, len(xs) - 1, 2):
+            c0 = max(0, min(width, int(math.ceil(xs[k] - 0.5))))
+            c1 = max(c0, min(width, int(math.ceil(xs[k + 1] - 0.5))))
+            if c1 <= c0:
+                continue
+            target_pixels += c1 - c0
+            if allowed_codes:
+                row_slice = codes[row_base + c0 : row_base + c1]
+                for code in row_slice:
+                    if code in allowed_codes:
+                        intersection += 1
+
+    actual_pixels = sum(code_counts.get(code, 0) for code in allowed_codes)
+    min_c, min_r, max_c, max_r = width, height, -1, -1
+    for code in allowed_codes:
+        bbox = object_boxes.get(code)
+        if bbox is None:
+            continue
+        if bbox[0] < min_c:
+            min_c = bbox[0]
+        if bbox[1] < min_r:
+            min_r = bbox[1]
+        if bbox[2] > max_c:
+            max_c = bbox[2]
+        if bbox[3] > max_r:
+            max_r = bbox[3]
+    actual_box = None if max_c < min_c or max_r < min_r else [
+        min_c / width,
+        min_r / height,
+        (max_c + 1) / width,
+        (max_r + 1) / height,
+    ]
+    union = actual_pixels + target_pixels - intersection
+    iou = (intersection / union) if union > 0 else 0.0
+    return iou, actual_pixels, target_pixels, actual_box
 
 
 def _measure_view(scene, camera, checks, palette, graph, path):
     width, height, pixels = _mask_pixels(scene, path)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     evaluated_camera = camera.evaluated_get(depsgraph)
-    has_box_checks = any(check["kind"] == "box" for check in checks)
-    object_boxes = _scan_object_boxes(width, height, pixels) if has_box_checks else {}
+    needs_grid = any(check["kind"] in {"box", "silhouette"} for check in checks)
+    codes, object_boxes, code_counts = _scan_code_grid(width, height, pixels) if needs_grid else (None, {}, {})
 
     def owner(column, row):
         offset = ((height - 1 - row) * width + column) * 4
@@ -194,6 +279,28 @@ def _measure_view(scene, camera, checks, palette, graph, path):
         node_ids = {check["nodeId"]}
         allowed = {obj.name for obj in palette.values() if _belongs(obj, node_ids, graph)}
         entry = {"id": check["id"], "camera": camera.name, "samples": []}
+        if check["kind"] == "silhouette":
+            target_obj_name = check.get("objectName")
+            allowed_codes = {
+                code for code, obj in palette.items()
+                if code in code_counts and obj.name in allowed and _matches_object_filter(obj, target_obj_name)
+            }
+            iou, actual_px, target_px, actual_box = _measure_silhouette_iou(
+                width, height, codes, object_boxes, code_counts, allowed_codes, check["targetPolygon"]
+            )
+            if target_px <= 0:
+                entry["reason"] = "Target silhouette polygon covers zero pixels."
+            elif actual_px <= 0 or actual_box is None:
+                entry["reason"] = "No visible pixels for the mapped node/object in this camera view."
+            else:
+                entry["iou"] = round(float(iou), 6)
+                entry["actualPixels"] = int(actual_px)
+                entry["targetPixels"] = int(target_px)
+                entry["actualBox"] = actual_box
+                entry["objectNames"] = sorted({palette[c].name for c in allowed_codes})
+            yield entry
+            continue
+
         if check["kind"] == "box":
             target_obj_name = check.get("objectName")
             min_c, min_r, max_c, max_r = width, height, -1, -1

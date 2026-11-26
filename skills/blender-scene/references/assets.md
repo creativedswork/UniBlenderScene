@@ -1,11 +1,16 @@
-# Single-object assets during geometry
+# Object and prototype assets during geometry
 
-Every standalone object uses an applicable host 3D API Provider when available.
-This includes furniture, devices, characters and props, not only hero assets.
-Blender modeling is allowed only when discovery finds no applicable Provider.
-Room surfaces and simple geometric primitives may be declared `structure`;
-inspect and preserve already-built assets as `existing`. Do not classify a chair,
-headset or figurine as room structure to avoid the Provider workflow.
+Every standalone `object` and every repeated/scattered discrete `prototype`
+uses an applicable host 3D API Provider when available. This includes hero
+buildings, furniture, devices, characters, props, trees, rocks, foliage
+clusters, lamps and modular architectural units. Blender procedural modeling is
+allowed for `object` or `prototype` nodes only when discovery establishes no
+applicable Provider. Declare `structure` only for continuous surfaces
+(`sceneRole` set to `terrain`, `background_envelope`, or `volume_effect`) or
+attached `part` surfaces; inspect and preserve already-built assets as
+`existing`. Never classify discrete props, trees, rocks or towers as
+`structure` to bypass the Provider workflow, and never scatter `Collection
+Instance` objects under a `structure` node in a reference reconstruction.
 
 For a scene request, the Provider owns object generation and this workflow owns
 scene assembly and review. Follow its authentication, cost, reference-image and
@@ -25,7 +30,7 @@ delivery, or a concrete blocker; report the exact blocker when stopping early.
    expose a controlled CLI without a corresponding MCP generation tool. A Skill
    is a Provider candidate when it supplies the needed 3D operation; names alone
    do not establish applicability.
-   For every `object` node, record applicable tool IDs or `skill:<name>` IDs in
+   For every `object` or `prototype` node, record applicable tool IDs or `skill:<name>` IDs in
    `providers` and the discovery evidence through `scene_asset_strategy`. A known
    candidate with unresolved access, authentication, cost or reference-image
    prerequisites stays pending; it does not become absent. A nonempty Provider
@@ -57,10 +62,17 @@ delivery, or a concrete blocker; report the exact blocker when stopping early.
    Blender. The service requires both evidence fields, including when reusing a
    saved fallback, but trusts the host's observations; it cannot enumerate the
    host's tools or Skills or certify that its claims are true.
-5. Import the recorded GLB through `scene_edit`. Tag each asset root with
-   `scene_node_id`, `provider_task_id` and `provider_asset_sha256` using the saved
-   strategy's values. A visible descendant mesh must exist before rendering.
-   Inspect materials, dimensions, origin, rotation mode and evaluated placement;
+5. Import the recorded GLB through `scene_edit`. Tag each asset root (and, for
+   `kind: "prototype"`, either the unlinked prototype collection meshes or each
+   `instance_type = "COLLECTION"` `Empty` instance) with `scene_node_id`,
+   `provider_task_id` and `provider_asset_sha256` using the saved strategy's
+   values. Do not mix hand-crafted `bmesh` primitives or extra mesh datablocks
+   into a Provider-backed `object` or `prototype` node—the service validates
+   mesh ownership and GLB mesh-datablock count before rendering. If a silhouette
+   differs from the reference, adjust camera framing, yaw rotation, or distinct
+   graph nodes, or regenerate a cleaner asset rather than stuffing procedural
+   cones or cubes onto a Provider GLB. Inspect materials, dimensions, origin,
+   rotation mode and front/back yaw via `images: "alignment"` during `geometry`;
    follow [Blender code guidance](blender-code.md#imported-glb-checks). Imported
    materials can accompany geometry; material refinement follows composition
    approval. Structural review overrides their appearance on a preview copy;

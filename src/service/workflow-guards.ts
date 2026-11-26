@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
-export type AssetRequirement = { nodeId: string; kind: "object" | "structure" | "existing" | "holon"; reason: string };
+export type AssetRequirement = { nodeId: string; kind: "object" | "prototype" | "structure" | "existing" | "holon"; reason: string };
 export type WorldBounds = {
   min: [number, number, number];
   max: [number, number, number];
@@ -167,10 +167,33 @@ export function validateHolonSpecs(
 }
 export type AssetStrategy = { nodeId: string; providers: string[]; evidence: string;
   discovery?: { tools: string; skills: string };
-  provider?: string; taskId?: string; artifactPath?: string; sha256?: string };
+  provider?: string; taskId?: string; artifactPath?: string; sha256?: string; glbMaxMeshDatablocks?: number };
 export type GraphReview = { checks: { id: string; passed: boolean; evidence: string }[];
   referenceEvidence: { reference: string; observation: string }[] };
 export const GRAPH_CHECKS = ["coverage", "hierarchy", "spatial", "stage_checklists"];
+
+function parseGlbMaxMeshDatablocks(bytes: Buffer): number | undefined {
+  if (bytes.length < 20) return undefined;
+  const chunkLen = bytes.readUInt32LE(12);
+  const chunkType = bytes.readUInt32LE(16);
+  if (chunkType !== 0x4e4f534a || chunkLen === 0 || 20 + chunkLen > bytes.length) return undefined;
+  try {
+    const gltf = JSON.parse(bytes.toString("utf8", 20, 20 + chunkLen).replace(/\0+$/, "").trim()) as {
+      meshes?: { primitives?: unknown[] }[];
+      nodes?: { mesh?: number }[];
+    };
+    const primTotal = Array.isArray(gltf.meshes)
+      ? gltf.meshes.reduce((acc, m) => acc + Math.max(1, Array.isArray(m?.primitives) ? m.primitives.length : 1), 0)
+      : 0;
+    const meshNodes = Array.isArray(gltf.nodes)
+      ? gltf.nodes.filter((n) => typeof n?.mesh === "number").length
+      : 0;
+    const count = Math.max(primTotal, meshNodes);
+    return count > 0 ? count : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function verifyGraphReview(review: GraphReview, references: string[]): void {
   if (review.checks.length !== GRAPH_CHECKS.length || new Set(review.checks.map((c) => c.id)).size !== GRAPH_CHECKS.length ||
@@ -187,7 +210,9 @@ export function verifyGraphReview(review: GraphReview, references: string[]): vo
 export function verifyAssetStrategy(root: string, requirement: AssetRequirement, strategy: AssetStrategy, allowPending = false): AssetStrategy {
   if (!strategy.evidence.trim() || new Set(strategy.providers).size !== strategy.providers.length ||
       strategy.providers.some((p) => !p.trim())) throw new Error("Record provider discovery evidence and distinct provider IDs (tools or Skills).");
-  if (requirement.kind !== "object") throw new Error("Only standalone objects require a provider strategy.");
+  if (requirement.kind !== "object" && requirement.kind !== "prototype") {
+    throw new Error("Only standalone object or prototype assets require a provider strategy.");
+  }
   if (!strategy.providers.length) {
     if (strategy.provider || strategy.artifactPath || strategy.taskId) throw new Error("Blender fallback requires no applicable provider.");
     if (!strategy.discovery?.tools?.trim() || !strategy.discovery?.skills?.trim()) {
@@ -197,7 +222,7 @@ export function verifyAssetStrategy(root: string, requirement: AssetRequirement,
   }
   if (allowPending && !strategy.artifactPath) {
     if (strategy.provider && !strategy.providers.includes(strategy.provider)) throw new Error("Select a discovered provider.");
-    return { ...strategy, sha256: undefined };
+    return { ...strategy, sha256: undefined, glbMaxMeshDatablocks: undefined };
   }
   if (!strategy.provider || !strategy.providers.includes(strategy.provider) || !strategy.taskId?.trim() || !strategy.artifactPath) {
     throw new Error("An available provider requires its task ID and downloaded local GLB; activation or failure is not a Blender fallback.");
@@ -212,5 +237,6 @@ export function verifyAssetStrategy(root: string, requirement: AssetRequirement,
   }
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   if (!allowPending && strategy.sha256 && strategy.sha256 !== sha256) throw new Error("Recorded provider artifact changed; record the new result before importing.");
-  return { ...strategy, artifactPath: path, sha256 };
+  const glbMaxMeshDatablocks = parseGlbMaxMeshDatablocks(bytes);
+  return { ...strategy, artifactPath: path, sha256, ...(glbMaxMeshDatablocks !== undefined ? { glbMaxMeshDatablocks } : {}) };
 }
