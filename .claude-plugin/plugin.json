@@ -1,7 +1,7 @@
 {
   "name": "uni-blender-scene",
-  "version": "0.7.0",
-  "description": "Blender scene creation and review for Codex, Claude Code, and other agent harnesses, powered by shared Skills and MCP.",
+  "version": "0.9.2",
+  "description": "Blender scene creation and review for Codex, Claude Code, Cursor, TRAE, and other agent harnesses, powered by shared Skills and MCP.",
   "author": { "name": "CreativeDSWork" },
   "repository": "https://github.com/creativedswork/UniBlenderScene",
   "mcpServers": "./harnesses/claude-code/mcp.json"

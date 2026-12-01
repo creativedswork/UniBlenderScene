@@ -128,11 +128,14 @@ test("finite revision preserves legacy content/history and grants exactly three 
     store.edit(scene.id, "pass"); await store.settled();
     assert.equal(scene.iteration, 22 + index); assert.equal(grant.spent, index + 1);
     store.review(scene.id, review(scene, scene.iteration, 74 + index)); await store.settled();
-    const decision = store.workflowState(scene).pendingDecision!;
-    assert.equal(decision.nextPhase, "composition");
-    store.reviewDecision(scene.id, index === 2, undefined, undefined,
-      { reviewId: decision.reviewId, ...(index === 2 ? { acceptGaps: true } : {}) });
-    await store.settled();
+    if (index < 2) {
+      assert.equal(scene.stage, "edit", "Finite revision with remaining rounds self-heals in edit");
+    } else {
+      const decision = store.workflowState(scene).pendingDecision!;
+      assert.equal(decision.nextPhase, "composition");
+      store.reviewDecision(scene.id, true, undefined, undefined, { reviewId: decision.reviewId, acceptGaps: true });
+      await store.settled();
+    }
   }
   assert.equal(grant.status, "closed"); assert.equal(scene.workflowIndex, 1);
   assert.equal(scene.stage, "review"); assert.equal(scene.inspection!.stage, "composition");
@@ -564,6 +567,45 @@ test("multi-view reviews reject omitted auxiliary evidence and unknown reference
   assert.throws(()=>store.review(scene.id,{...r,observations:r.observations!.map(o=>({...o,referenceView:"not-a-view"}))}),/supplied reference asset/);
 });
 
+test("explicit acceptance preserves the latest reviewed archive instead of a restored older checkpoint", async () => {
+  const { store, scene, request, blender, root } = await legacyRevisionFixture();
+  store.revise(scene.id, { ...request, additionalBudget: 2 });
+  for (const score of [74, 60]) {
+    blender.value = `candidate${score}`;
+    store.edit(scene.id, "pass"); await store.settled();
+    store.review(scene.id, review(scene, scene.iteration, score)); await store.settled();
+  }
+  assert.equal(scene.best!.iteration, 22);
+  assert.equal(readFileSync(store.path(scene, "current.blend"), "utf8"), "candidate74");
+  const decision = store.workflowState(scene).pendingDecision!;
+  const localPath = store.path(scene, "reviewed.blend");
+  writeFileSync(localPath, "candidate60");
+  const sha256 = createHash("sha256").update("candidate60").digest("hex");
+  const options = { reviewId: decision.reviewId, acceptGaps: true, reviewedCheckpoint: { localPath, sha256 } };
+  assert.throws(() => store.reviewDecision(scene.id, true, undefined, undefined,
+    { ...options, reviewId: "stale" }), /reviewId/);
+  assert.throws(() => store.reviewDecision(scene.id, false, undefined, undefined, options), /explicit gap acceptance/);
+  assert.throws(() => store.reviewDecision(scene.id, true, undefined, undefined,
+    { ...options, reviewedCheckpoint: { localPath, sha256: "0".repeat(64) } }), /SHA-256/);
+  const external = join(root, "outside.blend"); writeFileSync(external, "candidate60");
+  assert.throws(() => store.reviewDecision(scene.id, true, undefined, undefined,
+    { ...options, reviewedCheckpoint: { localPath: external, sha256 } }), /inside the scene/);
+  const history = structuredClone(scene.reviews);
+  store.reviewDecision(scene.id, true, undefined, undefined, options); await store.settled();
+  assert.deepEqual(scene.reviews, history);
+  assert.equal(scene.reviews.at(-1)!.criteria[0]!.passed, false);
+  assert.equal(scene.revisions!.at(-1)!.spent, 2);
+  assert.equal(scene.currentContentIteration, 23);
+  assert.equal(store.workflowState(scene).phase, "composition");
+  assert.equal(scene.compositionApproved, false);
+  assert.equal(readFileSync(store.path(scene, "current.blend"), "utf8"), "candidate60");
+  assert.equal(scene.acceptedStageGaps!.at(-1)!.checkpointIteration, 23);
+  assert.equal(scene.acceptedStageGaps!.at(-1)!.checkpointSha256, sha256);
+  assert.deepEqual(scene.acceptedStageGaps!.at(-1)!.issues, decision.issues);
+  const restarted = new SceneStore(root, blender);
+  assert.equal(restarted.get(scene.id).currentContentIteration, 23);
+});
+
 test("a visible mismatch keeps a reference checkpoint as work after composition budget exhaustion", async () => {
   const { store, root, blender } = setup();
   const scene = store.create("Rebuild the landscape");
@@ -622,20 +664,16 @@ test("failed geometry, material and lighting reviews wait for the user's stage d
     return store.workflowState(scene);
   };
   const geometry = await runReview(false);
-  assert.equal(geometry.status, "awaiting_review");
-  assert.equal(geometry.pendingDecision?.nextPhase, "composition");
-  assert.equal(geometry.pendingDecision?.remainingRounds, 1);
-  assert.deepEqual(geometry.pendingDecision?.issues, [{ id: "cube", evidence: "Rendered image inspected" }]);
-  assert.throws(() => store.edit(scene.id, "pass"), /review/);
-  assert.throws(() => store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: "stale" }), /reviewId/);
-  store.reviewDecision(scene.id, false, "Refine the cube silhouette", undefined, { reviewId: geometry.pendingDecision!.reviewId });
+  assert.equal(geometry.status, "edit");
+  assert.equal(geometry.phase, "geometry");
   assert.equal(scene.stageAllowances!.geometry!.spent, 1);
-  assert.equal(scene.reviewFeedback, "Refine the cube silhouette");
+  assert.deepEqual(scene.remainingGaps, ["cube"]);
   assert.equal((await runReview(true)).phase, "composition");
   assert.equal((await runReview(true)).presentation.purpose, "confirmation");
   store.reviewDecision(scene.id, true);
 
   const materials = await runReview(true, false);
+  assert.throws(() => store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: "stale" }), /reviewId/);
   assert.equal(materials.pendingDecision?.nextPhase, "lighting");
   assert.equal(materials.pendingDecision?.issues[0]?.id, "reference_view:reference");
   assert.equal(materials.presentation.mode, "appearance");
@@ -828,9 +866,8 @@ test("reference alignment blocks a high-scoring review until major regions match
   assert.throws(() => store.review(scene.id, review(scene, 1, 95, true)), /every reference anchor/);
   store.review(scene.id, mismatch);
   await store.settled();
-  assert.equal(scene.stage, "awaiting_review");
+  assert.equal(scene.stage, "edit");
   assert.equal(scene.best?.alignmentMaxError, 0.2);
-  store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: store.workflowState(scene).pendingDecision!.reviewId });
   store.edit(scene.id, "result = {}"); await store.settled();
   store.review(scene.id, {
     ...review(scene, 2, 95, true),
@@ -871,17 +908,15 @@ test("checkpoint reference checks gate acceptance and survive a continuation", a
   store.edit(scene.id, "pass"); await store.settled();
   store.review(scene.id, { ...review(scene, 1, 100, true), referenceAlignment: alignment });
   await store.settled();
-  assert.equal(scene.stage, "awaiting_review");
+  assert.equal(scene.stage, "edit");
   assert.deepEqual(scene.best!.referenceMeasurements!.map(item => item.status), ["failed", "passed"]);
-  store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: store.workflowState(scene).pendingDecision!.reviewId });
 
-  blender.referenceCaptures = capture(0.65);
+  blender.referenceCaptures = capture(0.70);
   store.edit(scene.id, "pass"); await store.settled();
   store.review(scene.id, { ...review(scene, 2, 80, true), referenceAlignment: alignment });
   await store.settled();
-  assert.equal(scene.stage, "awaiting_review");
+  assert.equal(scene.stage, "edit");
   assert.equal(scene.best!.iteration, 2);
-  store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: store.workflowState(scene).pendingDecision!.reviewId });
 
   blender.referenceCaptures = capture(0.66);
   store.edit(scene.id, "pass"); await store.settled();

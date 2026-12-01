@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "uni-blender-scene": {
+      "command": "./scripts/trae-mcp.sh",
+      "args": []
+    }
+  }
+}

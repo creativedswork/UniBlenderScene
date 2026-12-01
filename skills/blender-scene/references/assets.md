@@ -1,16 +1,40 @@
-# Object and prototype assets during geometry
+# Four-way topology asset routing during geometry
 
-Every standalone `object` and every repeated/scattered discrete `prototype`
-uses an applicable host 3D API Provider when available. This includes hero
-buildings, furniture, devices, characters, props, trees, rocks, foliage
-clusters, lamps and modular architectural units. Blender procedural modeling is
-allowed for `object` or `prototype` nodes only when discovery establishes no
-applicable Provider. Declare `structure` only for continuous surfaces
-(`sceneRole` set to `terrain`, `background_envelope`, or `volume_effect`) or
-attached `part` surfaces; inspect and preserve already-built assets as
-`existing`. Never classify discrete props, trees, rocks or towers as
-`structure` to bypass the Provider workflow, and never scatter `Collection
-Instance` objects under a `structure` node in a reference reconstruction.
+Route every planned node by geometric topology before construction:
+
+1. **`object` (Organic / curved standalone hero items → 3D Provider)**:
+   Characters, creatures, vehicles, statues, furniture with organic upholstery,
+   and standalone curved hero props (such as an ornate windmill head or hero
+   fountain centerpiece). Requires `scene_asset_strategy`.
+2. **`procedural_architecture` (Multi-part buildings & hard-surface structures →
+   Blender multi-mesh + modifiers, NO Provider)**:
+   Castles, fortresses, towers, curtain walls, bridges, houses, storefronts, and
+   architectural shells (`sceneRole: "architecture"`). Never stuff a multi-wing
+   or multi-spire building into one single-mesh Provider GLB (voxel budgets turn
+   large buildings into melted low-poly blobs). Build crisp architectural
+   assemblies directly in Blender using multiple meshes plus modifiers (`Bevel`,
+   `Array`, `Solidify`, `Boolean`), decompose large buildings (`targetBox` area
+   `>= 8%`) into primary mass + child `part` nodes, and verify contours with
+   `kind: "silhouette"` reference checks.
+3. **`prototype` vs `procedural_scatter` (Dual-track scatter)**:
+   - `prototype` (→ 3D Provider + `Collection Instance`): midground discrete
+     assets with prominent individual silhouettes (hero broadleaf/conifer trees,
+     signature boulders, ornate streetlamps). Requires `scene_asset_strategy`.
+   - `procedural_scatter` (`sceneRole: "scatter_layer"` → Blender Geometry Nodes
+     or procedural cluster `Collection Instance`, NO Provider): high-density
+     meadow grass, wildflower carpets, pebble beds, and small foliage cover.
+4. **`structure` (Continuous terrain & environment fields → Blender procedural,
+   NO Provider)**:
+   Continuous surfaces (`sceneRole` set to `terrain`, `background_envelope`, or
+   `volume_effect`) and small attached `part` trim; preserve existing scene
+   geometry as `existing`. Large terrains (`>= 80 m` span, `>= 4 m` relief)
+   require `>= 6400` vertices and multi-frequency fractal/ridge/outcrop detail
+   rather than smooth Gaussian mounds.
+
+Blender procedural modeling is allowed for `object` or `prototype` nodes only
+when discovery establishes no applicable Provider. Never classify discrete
+characters, vehicles, or hero props as `structure` or `procedural_architecture`
+to bypass the Provider workflow.
 
 For a scene request, the Provider owns object generation and this workflow owns
 scene assembly and review. Follow its authentication, cost, reference-image and
@@ -37,11 +61,22 @@ delivery, or a concrete blocker; report the exact blocker when stopping early.
    list without an artifact blocks mutation. Follow the selected Provider's
    instructions; selection, authentication and cost approval belong to the host.
    Do not put credentials in this service.
-2. Prepare an isolated object reference from the supplied views and inspect it.
-   A whole room image is not a single-object input. Explain the object, selected
-   model, format and cost; obtain paid-generation approval under the Provider's
-   rules. Pending approval, API failure or exhausted credits leave the asset
-   unresolved; they do not establish that no Provider exists.
+2. **Crop directly from the supplied reference image (`referenceCrop`)**:
+   For any `object` or `prototype` visible in `referenceInventory`, crop a tight
+   local patch around that subject from the stored reference image into
+   `.canova/runs/<scene-id>/inputs/<node-id>-crop.png` (for example with Python
+   `PIL.Image` / `pngjs` or macOS `sips`), inspect the crop, and pass that exact
+   crop image to the image-to-3D Provider. For a resolved structural conflict,
+   use the view supporting the selected target; keep incompatible auxiliary
+   versions out of the Provider's generation inputs. **Never run text-to-image to invent a
+   synthetic concept sheet when the subject is visible in the user's reference
+   image.** Pass `referenceCrop: { sourceReference, cropBox: [left, top, right,
+   bottom], cropPath }` in `scene_asset_strategy`; the service verifies image
+   headers, workspace containment, and overlap against `referenceInventory`.
+   Explain the object, selected model, format and cost; obtain paid-generation
+   approval under the Provider's rules. Pending approval, API failure or
+   exhausted credits leave the asset unresolved; they do not establish that no
+   Provider exists.
 3. After `scene_plan_review` passes, generate independent models using
    [parallel generation](#parallel-generation). Poll each task and download its
    GLB through the Provider's supported tools into a separate
@@ -65,10 +100,13 @@ delivery, or a concrete blocker; report the exact blocker when stopping early.
 5. Import the recorded GLB through `scene_edit`. Tag each asset root (and, for
    `kind: "prototype"`, either the unlinked prototype collection meshes or each
    `instance_type = "COLLECTION"` `Empty` instance) with `scene_node_id`,
-   `provider_task_id` and `provider_asset_sha256` using the saved strategy's
-   values. Do not mix hand-crafted `bmesh` primitives or extra mesh datablocks
-   into a Provider-backed `object` or `prototype` node—the service validates
-   mesh ownership and GLB mesh-datablock count before rendering. If a silhouette
+   `provider_task_id` and `provider_asset_sha256` using the
+   saved strategy's values. **Keep Provider GLB world scaling uniform**
+   (`max(sx, sy, sz) / min(sx, sy, sz) <= 1.35`); never squash or stretch an
+   imported asset to force-fit a 2D `targetBox`. Do not mix hand-crafted `bmesh`
+   primitives or extra mesh datablocks into a Provider-backed `object` or
+   `prototype` node—the service validates mesh ownership, GLB mesh-datablock
+   count, and uniform scale ratio before rendering. If a silhouette
    differs from the reference, adjust camera framing, yaw rotation, or distinct
    graph nodes, or regenerate a cleaner asset rather than stuffing procedural
    cones or cubes onto a Provider GLB. Inspect materials, dimensions, origin,

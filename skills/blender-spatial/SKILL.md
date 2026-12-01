@@ -1,6 +1,6 @@
 ---
 name: blender-spatial
-description: Use alongside blender-scene for numeric spatial layout optimization or learning reusable Python spatial scoring functions. Does not own asset generation or scene approval.
+description: Score and optimize numeric scene layouts or learn reusable Python spatial rewards. Use for measurable spatial constraints; co-load blender-scene for production and approval.
 ---
 
 # Spatial scoring and layout learning
@@ -17,12 +17,22 @@ Skill's dedicated scene tools. Discover `scene_optimize` and the existing
 before attempting this workflow. Missing tools require service recovery through
 blender-setup, not an alternate Blender connection.
 
+## Load by operation
+
+Read [relation fields](../blender-scene/references/relations.md) only when
+constructing or reviewing relations. Inspect the needed bundled
+[Python rewards](scripts/scores.py) when selecting or diagnosing their behavior.
+Read [the scorer contract](references/scorer-contract.md) before developing,
+validating or activating a candidate; ordinary layout search does not need
+candidate-development context. For retrospective or shared library operations,
+co-load the Scene Skill Library, which selects its maintenance procedure.
+
 ## Plan measurable relations
 
 Inspect assets and establish world units and coordinate frames. Keep one
 predicate per relation: separate support, relative placement and orientation.
-Read [relation fields](../blender-scene/references/relations.md) when constructing
-the plan. Bind spatial criteria to stages that must check them.
+Use the relation fields to construct the plan. Bind spatial criteria to stages
+that must check them.
 
 The bundled [Python rewards](scripts/scores.py) implement support, center
 alignment and adjacent spacing. `scene_plan` freezes their source/hash and
@@ -56,8 +66,8 @@ support surface. Use inspected part nodes when available; do not invent them.
    visual acceptance. Submit normal criterion and relation reviews; do not
    refill budgets or approve composition through optimization.
 5. If a scorer misrepresents the relationship, develop a generic correction.
-   Read [the scorer contract](references/scorer-contract.md) before changing
-   code. First-scene exploratory code can run through `scene_edit` and remain
+   Use the scorer contract before changing code. First-scene exploratory code
+   can run through `scene_edit` and remain
    task-local script evidence. A candidate with verified source lessons can be
    proposed and fixture-validated, then tried through `scorerOverrides` on
    `scene_optimize`. Such a trial does not change plan pins or review thresholds.

@@ -31,8 +31,9 @@ or more recognizable landmarks across overlapping views to check relative
 camera direction, height and occlusion. Fit the lens and framing per image.
 Render the same geometry from each camera and compare its paired image at the
 same crop. Use the primary view for the default camera and its image-space
-anchors. When images imply conflicting geometry, identify the conflicting
-landmark or occlusion and keep one consistent layout.
+anchors. Apply the selected target from
+[multi-view conflict resolution](scene-interpretation.md#resolve-multi-view-conflicts).
+Check compatible auxiliary features without reintroducing excluded structures.
 
 ## Match the lighting in the render
 

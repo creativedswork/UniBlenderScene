@@ -1,6 +1,6 @@
 # Open-world holonic decomposition & Generator-Critic waves
 
-Use this workflow alongside `SKILL.md` whenever a scene meets any open-world or multi-zone condition:
+Use this workflow alongside [blender-scene](../SKILL.md) whenever a scene meets any open-world or multi-zone condition:
 
 - Estimated horizontal span exceeds **120 m**, or subject scale ratio (e.g. a 2 m prop inside a 1000 m valley) exceeds **1 : 100**.
 - The scene contains **3 or more** spatially distinct clusters (e.g. mountain backdrop, river bridge, harbor pier, village square, hilltop citadel).
@@ -15,10 +15,18 @@ Keep normal single-room, tabletop, or single-landmark requests without distinct 
 
 Before freezing `scene_plan`, inspect whether multiple supplied references come from **one strict Euclidean 3D space** (real photography / CAD / renders of one model) or a **thematic AI concept set** (where alley width, floor count, or distant skyline varies across shots):
 
-1. **Never tile one symmetric procedural loop across the whole scene** to satisfy conflicting shots.
-2. Anchor the shared main corridor/terrain and primary skyline opening to Image 1 (`reference` / `Reference Camera 1`).
-3. Stage distinct close-up vignettes (`reference-2`..`reference-6`, such as a night-market diner corner or an upper-canyon hologram bay) in dedicated corridor segments, cross-street intersections, or recessed plazas (`HolonSpec` zones) with bespoke asymmetric geometry matching that paired view.
-4. Bind **2–6 `kind: "box"` mask checks** per paired view in `referenceChecks` (covering storefronts, signs, hero props, vehicles, and characters)—never rely on a single `point` Empty per auxiliary view.
+Apply the target selected under
+[multi-view conflict resolution](scene-interpretation.md#resolve-multi-view-conflicts).
+Do not create extra vignettes to preserve incompatible versions of the same
+object. Use dedicated `HolonSpec` zones only for genuinely distinct places or
+objects established by the references or user decisions. Anchor the shared
+substrate and main skyline to the primary reference.
+
+Bind **2–6 `kind: "box"` mask checks** per paired view on compatible selected
+targets; never rely on a single `point` Empty. A camera-zone holon improves
+local framing but does not exempt contradictory structure from reconciliation.
+If a mandatory view has no viable compatible check, resolve that planning
+limitation before extracting or constructing child scenes.
 
 ---
 

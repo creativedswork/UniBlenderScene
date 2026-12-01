@@ -189,7 +189,7 @@ def _scan_code_grid(width, height, pixels):
     return codes, boxes, counts
 
 
-def _measure_silhouette_iou(width, height, codes, object_boxes, code_counts, allowed_codes, polygon):
+def _measure_silhouette_iou(width, height, codes, object_boxes, code_counts, allowed_codes, polygon, terrain_codes=()):
     pts = [(float(p[0]) * width, float(p[1]) * height) for p in polygon]
     n = len(pts)
     edges = []
@@ -217,6 +217,8 @@ def _measure_silhouette_iou(width, height, codes, object_boxes, code_counts, all
     row_end = min(height, int(math.ceil(max_y)) + 1)
     target_pixels = 0
     intersection = 0
+    terrain_occluded = 0
+    blocking_terrain = set(terrain_codes) - set(allowed_codes) if terrain_codes else set()
     for row in range(row_start, row_end):
         py = row + 0.5
         xs = [x0 + (py - y0) * inv_slope for (y0, y1, x0, inv_slope) in edges if y0 <= py < y1]
@@ -230,11 +232,13 @@ def _measure_silhouette_iou(width, height, codes, object_boxes, code_counts, all
             if c1 <= c0:
                 continue
             target_pixels += c1 - c0
-            if allowed_codes:
+            if allowed_codes or blocking_terrain:
                 row_slice = codes[row_base + c0 : row_base + c1]
                 for code in row_slice:
                     if code in allowed_codes:
                         intersection += 1
+                    elif code in blocking_terrain:
+                        terrain_occluded += 1
 
     actual_pixels = sum(code_counts.get(code, 0) for code in allowed_codes)
     min_c, min_r, max_c, max_r = width, height, -1, -1
@@ -258,15 +262,42 @@ def _measure_silhouette_iou(width, height, codes, object_boxes, code_counts, all
     ]
     union = actual_pixels + target_pixels - intersection
     iou = (intersection / union) if union > 0 else 0.0
-    return iou, actual_pixels, target_pixels, actual_box
+    terrain_occ_ratio = (terrain_occluded / target_pixels) if target_pixels > 0 else 0.0
+    return iou, actual_pixels, target_pixels, actual_box, terrain_occ_ratio
 
 
-def _measure_view(scene, camera, checks, palette, graph, path):
+def _box_terrain_ratio(width, height, codes, norm_box, blocking_terrain):
+    if not blocking_terrain or codes is None:
+        return 0.0
+    c0 = max(0, min(width, int(math.floor(float(norm_box[0]) * width))))
+    r0 = max(0, min(height, int(math.floor(float(norm_box[1]) * height))))
+    c1 = max(c0, min(width, int(math.ceil(float(norm_box[2]) * width))))
+    r1 = max(r0, min(height, int(math.ceil(float(norm_box[3]) * height))))
+    total = (c1 - c0) * (r1 - r0)
+    if total <= 0:
+        return 0.0
+    hit = 0
+    for row in range(r0, r1):
+        row_slice = codes[row * width + c0 : row * width + c1]
+        for code in row_slice:
+            if code in blocking_terrain:
+                hit += 1
+    return hit / total
+
+
+def _measure_view(scene, camera, checks, palette, graph, roles, path):
     width, height, pixels = _mask_pixels(scene, path)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     evaluated_camera = camera.evaluated_get(depsgraph)
+    cam_forward = (evaluated_camera.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))).normalized()
+    overhead_view = float(cam_forward.z) < -0.42
     needs_grid = any(check["kind"] in {"box", "silhouette"} for check in checks)
     codes, object_boxes, code_counts = _scan_code_grid(width, height, pixels) if needs_grid else (None, {}, {})
+    terrain_node_ids = {nid for nid, role in roles.items() if role == "terrain"}
+    terrain_codes = {
+        code for code, obj in palette.items()
+        if code in code_counts and _belongs(obj, terrain_node_ids, graph)
+    } if terrain_node_ids and needs_grid else set()
 
     def owner(column, row):
         offset = ((height - 1 - row) * width + column) * 4
@@ -277,7 +308,15 @@ def _measure_view(scene, camera, checks, palette, graph, path):
 
     for check in checks:
         node_ids = {check["nodeId"]}
+        node_role = roles.get(check["nodeId"])
+        check_terrain_occ = node_role not in {"terrain", "scatter_layer", "background_envelope", "volume_effect"}
         allowed = {obj.name for obj in palette.values() if _belongs(obj, node_ids, graph)}
+        # Explicit object ownership can narrow a broad graph group without
+        # changing the frozen reference target or tolerance.
+        bound = {obj.name for obj in palette.values()
+                 if check["id"] in obj.get("scene_reference_check_ids", [])}
+        if bound:
+            allowed &= bound
         entry = {"id": check["id"], "camera": camera.name, "samples": []}
         if check["kind"] == "silhouette":
             target_obj_name = check.get("objectName")
@@ -285,18 +324,32 @@ def _measure_view(scene, camera, checks, palette, graph, path):
                 code for code, obj in palette.items()
                 if code in code_counts and obj.name in allowed and _matches_object_filter(obj, target_obj_name)
             }
-            iou, actual_px, target_px, actual_box = _measure_silhouette_iou(
-                width, height, codes, object_boxes, code_counts, allowed_codes, check["targetPolygon"]
+            iou, actual_px, target_px, actual_box, terrain_occ = _measure_silhouette_iou(
+                width,
+                height,
+                codes,
+                object_boxes,
+                code_counts,
+                allowed_codes,
+                check["targetPolygon"],
+                terrain_codes if check_terrain_occ else (),
             )
             if target_px <= 0:
                 entry["reason"] = "Target silhouette polygon covers zero pixels."
             elif actual_px <= 0 or actual_box is None:
-                entry["reason"] = "No visible pixels for the mapped node/object in this camera view."
+                if check_terrain_occ and terrain_occ > 0.35:
+                    entry["reason"] = f"Terrain occlusion violation: {terrain_occ * 100:.1f}% of target silhouette is buried behind terrain with zero visible subject pixels."
+                else:
+                    entry["reason"] = "No visible pixels for the mapped node/object in this camera view."
             else:
                 entry["iou"] = round(float(iou), 6)
                 entry["actualPixels"] = int(actual_px)
                 entry["targetPixels"] = int(target_px)
                 entry["actualBox"] = actual_box
+                if overhead_view:
+                    entry["overheadView"] = True
+                elif check_terrain_occ and terrain_occ > 0.0:
+                    entry["terrainOcclusion"] = round(float(terrain_occ), 6)
                 entry["objectNames"] = sorted({palette[c].name for c in allowed_codes})
             yield entry
             continue
@@ -305,10 +358,12 @@ def _measure_view(scene, camera, checks, palette, graph, path):
             target_obj_name = check.get("objectName")
             min_c, min_r, max_c, max_r = width, height, -1, -1
             contributing = []
+            allowed_codes = set()
             for code, bbox in object_boxes.items():
                 obj = palette.get(code)
                 if obj is None or obj.name not in allowed or not _matches_object_filter(obj, target_obj_name):
                     continue
+                allowed_codes.add(code)
                 contributing.append(obj.name)
                 if bbox[0] < min_c:
                     min_c = bbox[0]
@@ -318,15 +373,33 @@ def _measure_view(scene, camera, checks, palette, graph, path):
                     max_c = bbox[2]
                 if bbox[3] > max_r:
                     max_r = bbox[3]
+            blocking_terrain = terrain_codes - allowed_codes if check_terrain_occ else set()
             if max_c < min_c or max_r < min_r:
-                entry["reason"] = "No visible pixels for the mapped node/object in this camera view."
+                full_occ = _box_terrain_ratio(width, height, codes, check["targetBox"], blocking_terrain)
+                if check_terrain_occ and full_occ > 0.35:
+                    entry["reason"] = f"Terrain occlusion violation: {full_occ * 100:.1f}% of target box is occluded by terrain with zero visible subject pixels."
+                else:
+                    entry["reason"] = "No visible pixels for the mapped node/object in this camera view."
             else:
-                entry["actualBox"] = [
+                actual_box = [
                     min_c / width,
                     min_r / height,
                     (max_c + 1) / width,
                     (max_r + 1) / height,
                 ]
+                entry["actualBox"] = actual_box
+                if overhead_view:
+                    entry["overheadView"] = True
+                elif blocking_terrain:
+                    tbox = check["targetBox"]
+                    full_occ = _box_terrain_ratio(width, height, codes, tbox, blocking_terrain)
+                    if full_occ > 0.0:
+                        entry["terrainOcclusion"] = round(float(full_occ), 6)
+                    if float(tbox[3]) - actual_box[3] > 0.04:
+                        clipped_zone = [tbox[0], max(float(tbox[1]), actual_box[3]), tbox[2], tbox[3]]
+                        lower_occ = _box_terrain_ratio(width, height, codes, clipped_zone, blocking_terrain)
+                        if lower_occ > 0.0:
+                            entry["lowerTerrainOcclusion"] = round(float(lower_occ), 6)
                 entry["objectNames"] = sorted(set(contributing))
             yield entry
             continue
@@ -395,9 +468,11 @@ def capture(request):
     scene = bpy.context.scene
     primary_camera = scene.camera
     graph = {node["id"]: node["parentId"] for node in request["graph"]}
+    roles = {node["id"]: node.get("sceneRole") for node in request["graph"]}
+    terrain_ids = {nid for nid, role in roles.items() if role == "terrain"}
     results = []
     try:
-        palette = _prepare_mask(scene, {check["nodeId"] for check in request["checks"]}, graph)
+        palette = _prepare_mask(scene, {check["nodeId"] for check in request["checks"]} | terrain_ids, graph)
         with TemporaryDirectory(dir=Path(request["checkpoint"]).parent) as directory:
             path = Path(directory) / "visibility.png"
             for view in request["views"]:
@@ -406,6 +481,8 @@ def capture(request):
                 try:
                     if not camera or camera.type != "CAMERA" or camera.data.type not in {"PERSP", "ORTHO"}:
                         raise ValueError("The paired perspective or orthographic camera is unavailable.")
+                    if abs(float(getattr(camera.data, "shift_x", 0.0))) > 0.08 or abs(float(getattr(camera.data, "shift_y", 0.0))) > 0.08:
+                        raise ValueError(f"Camera intrinsics violation on {camera.name}: abs(shift_x) and abs(shift_y) must be <= 0.08.")
                     if scene.render.use_border:
                         raise ValueError("Reference checks need full-frame renders with render borders disabled.")
                     if view["reference"] == "reference" and scene.render.pixel_aspect_x != scene.render.pixel_aspect_y:
@@ -422,7 +499,7 @@ def capture(request):
                     scale = min(1, 1024 / max(width, height))
                     scene.render.resolution_x = max(4, round(width * scale))
                     scene.render.resolution_y = max(4, round(height * scale))
-                    results.extend(_measure_view(scene, camera, checks, palette, graph, path))
+                    results.extend(_measure_view(scene, camera, checks, palette, graph, roles, path))
                 except (RuntimeError, ValueError) as error:
                     results.extend({"id": check["id"], "camera": camera.name if camera else None,
                                     "samples": [], "reason": str(error)} for check in checks)

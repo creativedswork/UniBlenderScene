@@ -1241,14 +1241,10 @@ bpy.data.objects["Diner_Sign"].location.x = 0.0
     nextAction: "Parent Cheat_Peak directly to Main_Tower",
   });
   assert.equal(parentRejRev.isError, undefined, JSON.stringify(parentRejRev.content));
-  const parentPaused = await poll(parentId);
-  const rejDec = await call("scene_review_decision", {
-    sceneId: parentId,
-    approved: false,
-    reviewId: parentPaused.workflowState.pendingDecision.reviewId,
-    feedback: "Parent Cheat_Peak directly to Main_Tower",
-  });
-  assert.equal(rejDec.isError, undefined, JSON.stringify(rejDec.content));
+  const parentAutoLoop = await poll(parentId);
+  assert.equal(parentAutoLoop.stage, "edit", "Unaccepted composition review within budget must silently self-heal back to edit");
+  assert.equal(parentAutoLoop.workflowState.pendingDecision, undefined);
+  assert.match(parentAutoLoop.reviewFeedback ?? "", /Parent Cheat_Peak directly to Main_Tower/);
 
   const fixParentEdit = await call("scene_edit", {
     sceneId: parentId,
@@ -1646,15 +1642,9 @@ for idx, xpos in enumerate((-3.8, 3.8)):
     nextAction: "Sculpt terrain into diagonal left-to-right slope while in geometry",
   });
   const geomBlocked = await poll(sceneId);
-  assert.equal(geomBlocked.stage, "awaiting_review", "Coarse silhouette mismatch must block geometry exit");
+  assert.equal(geomBlocked.stage, "edit", "Coarse silhouette mismatch must block geometry exit and loop back to edit");
+  assert.equal(geomBlocked.workflowState.phase, "geometry");
   assert.ok(geomBlocked.remainingGaps.includes("reference_check:terrain_slope_sil"));
-
-  await call("scene_review_decision", {
-    sceneId,
-    approved: false,
-    reviewId: geomBlocked.workflowState.pendingDecision.reviewId,
-    feedback: "Fix diagonal terrain slope in geometry",
-  });
 
   // 3. Rebuild diagonal slope in geometry -> silhouette IoU passes and advances to composition!
   await call("scene_edit", { sceneId, code: buildSceneCode(true) });
@@ -1710,3 +1700,768 @@ bpy.data.objects["Landmark_Spire"].location.x += 0.25
   };
 }
 
+export async function testTopologyAssetRoutingV5Pipeline(
+  call: CallFn,
+  poll: PollFn,
+  blenderClient: BlenderClient,
+  root: string,
+): Promise<Record<string, unknown>> {
+  const scratchDir = join(root, "v5-fixtures");
+  await mkdir(scratchDir, { recursive: true });
+  const srcKnightGlb = join(scratchDir, "knight_hero.glb");
+  const srcTreeGlb = join(scratchDir, "pine_proto.glb");
+
+  await blenderClient.execute(`
+import bpy
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=12, radius=0.6, location=(0.0, 0.0, 0.6))
+knight = bpy.context.active_object
+knight.name = "KnightHeroMesh"
+bpy.ops.export_scene.gltf(filepath=${JSON.stringify(srcKnightGlb)}, export_format="GLB", use_selection=False)
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.mesh.primitive_cone_add(vertices=10, radius1=0.5, depth=1.8, location=(0.0, 0.0, 0.9))
+tree = bpy.context.active_object
+tree.name = "PineProtoMesh"
+bpy.ops.export_scene.gltf(filepath=${JSON.stringify(srcTreeGlb)}, export_format="GLB", use_selection=False)
+result = {"ok": True}
+`);
+
+  const refDir = join(root, "v5-refs");
+  await mkdir(refDir, { recursive: true });
+  const ref1Path = join(refDir, "citadel-main.png");
+  const makeRefPng = (w: number, h: number, r: number, g: number, b: number): Buffer => {
+    const png = new PNG({ width: w, height: h });
+    for (let i = 0; i < w * h * 4; i += 4) {
+      png.data[i] = r; png.data[i + 1] = g; png.data[i + 2] = b; png.data[i + 3] = 255;
+    }
+    return PNG.sync.write(png);
+  };
+  await writeFile(ref1Path, makeRefPng(160, 120, 60, 110, 190));
+
+  const created = await call("scene_create", {
+    prompt: "实现如图所示的山丘城堡与花海场景",
+    reference: { local_path: ref1Path, attachmentNumber: 1, label: "Citadel meadow primary" },
+  });
+  assert.equal(created.isError, undefined, JSON.stringify(created.content));
+  const sceneInit = await poll(created.structuredContent!.id as string);
+  const sceneId = sceneInit.id as string;
+
+  const inputsDir = join(root, ".canova/runs", sceneId, "inputs");
+  await mkdir(inputsDir, { recursive: true });
+  const knightGlb = join(inputsDir, "knight_hero.glb");
+  const treeGlb = join(inputsDir, "pine_proto.glb");
+  const knightCrop = join(inputsDir, "knight_crop.png");
+  const treeCrop = join(inputsDir, "tree_crop.png");
+  await writeFile(knightGlb, await readFile(srcKnightGlb));
+  await writeFile(treeGlb, await readFile(srcTreeGlb));
+  await writeFile(knightCrop, makeRefPng(24, 32, 180, 180, 190));
+  await writeFile(treeCrop, makeRefPng(24, 24, 40, 140, 60));
+
+  const planRes = await call("scene_plan", {
+    sceneId,
+    summary: "Four-way routed citadel architecture, fractal hillside, procedural wildflower scatter, and Provider knight/tree",
+    criteria: [{ id: "citadel_fid", description: "Citadel silhouette, unoccluded foundation, and hillside match reference", severity: "blocker" }],
+    steps: ["Build fractal terrain, multi-part procedural citadel, procedural flower scatter, and import Provider assets"],
+    visualThreshold: 80,
+    referenceConsistency: "strict_euclidean",
+    referenceAnchors: [
+      { id: "anc_citadel", description: "Citadel", targetBox: [0.30, 0.15, 0.70, 0.55] },
+      { id: "anc_hill", description: "Hillside", targetBox: [0.0, 0.45, 1.0, 1.0] },
+    ],
+    referenceInventory: [
+      {
+        reference: "reference",
+        elements: [
+          { id: "e_hill", label: "Rocky Hillside", layer: "midground", targetBox: [0.0, 0.48, 1.0, 1.0], visualTraits: "Ridged green hillside with rocky outcrops", nodeId: "meadow_terrain" },
+          { id: "e_walls", label: "Citadel Curtain Walls", layer: "midground", targetBox: [0.30, 0.26, 0.70, 0.54], visualTraits: "Stone walls with corner towers", nodeId: "citadel_walls", distinctIdentity: true },
+          { id: "e_keep", label: "Central Keep Spire", layer: "midground", targetBox: [0.42, 0.14, 0.58, 0.32], visualTraits: "Square central keep with conical spire", nodeId: "citadel_keep", distinctIdentity: true },
+          { id: "e_knight", label: "Foreground Knight", layer: "foreground", targetBox: [0.12, 0.65, 0.24, 0.85], visualTraits: "Armored knight", nodeId: "knight_hero", distinctIdentity: true },
+          { id: "e_trees", label: "Midground Pines", layer: "midground", targetBox: [0.72, 0.42, 0.92, 0.58], visualTraits: "Conifer trees", nodeId: "pine_trees" },
+          { id: "e_flowers", label: "Wildflower Carpet", layer: "foreground", targetBox: [0.0, 0.75, 1.0, 1.0], visualTraits: "Dense meadow flowers", nodeId: "flower_carpet" },
+        ],
+      },
+    ],
+    referenceChecks: [
+      { id: "chk_walls_sil", kind: "silhouette", reference: "reference", nodeId: "citadel_walls", targetPolygon: [[0.24, 0.42], [0.24, 0.14], [0.76, 0.14], [0.76, 0.42]], tolerance: 0.48 },
+      { id: "chk_keep_sil", kind: "silhouette", reference: "reference", nodeId: "citadel_keep", targetPolygon: [[0.43, 0.34], [0.50, 0.15], [0.57, 0.34], [0.50, 0.34]], tolerance: 0.48 },
+      { id: "chk_hill_sil", kind: "silhouette", reference: "reference", nodeId: "meadow_terrain", targetPolygon: [[0.0, 0.48], [0.5, 0.56], [1.0, 0.48], [1.0, 1.0], [0.0, 1.0]], tolerance: 0.48 },
+      { id: "chk_knight_box", kind: "box", reference: "reference", nodeId: "knight_hero", targetBox: [0.10, 0.60, 0.28, 0.88], tolerance: 0.18 },
+      { id: "chk_trees_box", kind: "box", reference: "reference", nodeId: "pine_trees", targetBox: [0.70, 0.40, 0.94, 0.62], tolerance: 0.18 },
+      { id: "chk_flowers_box", kind: "box", reference: "reference", nodeId: "flower_carpet", targetBox: [0.0, 0.72, 1.0, 1.0], tolerance: 0.20 },
+    ],
+    graph: [
+      { id: "meadow_terrain", label: "Hillside", kind: "object", parentId: null, blenderObjectNames: ["Meadow_Terrain"], description: "Ridged hillside", sceneRole: "terrain" },
+      { id: "citadel_walls", label: "Citadel Walls", kind: "object", parentId: null, blenderObjectNames: ["Citadel_Wall_Main", "Citadel_Tower_L", "Citadel_Tower_R"], description: "Stone curtain wall and towers", sceneRole: "architecture" },
+      { id: "citadel_keep", label: "Central Keep", kind: "part", parentId: "citadel_walls", blenderObjectNames: ["Citadel_Keep_Body", "Citadel_Keep_Spire"], description: "Central keep and spire", sceneRole: "architecture" },
+      { id: "knight_hero", label: "Knight", kind: "object", parentId: null, blenderObjectNames: ["Knight_Root"], description: "Armored knight", sceneRole: "subject" },
+      { id: "pine_trees", label: "Pines", kind: "object", parentId: null, blenderObjectNames: ["Pine_Inst_0"], description: "Pine tree prototype", sceneRole: "scatter_layer" },
+      { id: "flower_carpet", label: "Wildflowers", kind: "object", parentId: null, blenderObjectNames: ["Flower_Inst_0"], description: "Procedural wildflower scatter", sceneRole: "scatter_layer" },
+    ],
+    assets: [
+      { nodeId: "meadow_terrain", kind: "structure", reason: "Continuous fractal hillside" },
+      { nodeId: "citadel_walls", kind: "procedural_architecture", reason: "Multi-part procedural stone walls and corner towers" },
+      { nodeId: "citadel_keep", kind: "procedural_architecture", reason: "Procedural keep tower and conical roof" },
+      { nodeId: "knight_hero", kind: "object", reason: "Hero knight GLB" },
+      { nodeId: "pine_trees", kind: "prototype", reason: "Midground pine prototype GLB" },
+      { nodeId: "flower_carpet", kind: "procedural_scatter", reason: "High-density procedural flower scatter" },
+    ],
+    workflow: {
+      stages: [
+        { name: "geometry", criterionIds: ["citadel_fid"], budget: 3 },
+        { name: "composition", criterionIds: ["citadel_fid"], budget: 2 },
+        { name: "final", criterionIds: ["citadel_fid"], budget: 2 },
+      ],
+    },
+  });
+  assert.equal(planRes.isError, undefined, JSON.stringify(planRes.content));
+
+  const planRev = await call("scene_plan_review", {
+    sceneId,
+    checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "Verified" })),
+    referenceEvidence: [{ reference: "reference", observation: "Citadel on hilltop above flower meadow" }],
+  });
+  assert.equal(planRev.isError, undefined, JSON.stringify(planRev.content));
+
+  const knightStrat = await call("scene_asset_strategy", {
+    sceneId,
+    nodeId: "knight_hero",
+    providers: ["local-fixture"],
+    provider: "local-fixture",
+    taskId: "task_knight_v5",
+    artifactPath: knightGlb,
+    evidence: "Cropped knight from primary reference",
+    referenceCrop: { sourceReference: "reference", cropBox: [0.10, 0.63, 0.26, 0.87], cropPath: knightCrop },
+  });
+  assert.equal(knightStrat.isError, undefined, JSON.stringify(knightStrat.content));
+
+  const treeStrat = await call("scene_asset_strategy", {
+    sceneId,
+    nodeId: "pine_trees",
+    providers: ["local-fixture"],
+    provider: "local-fixture",
+    taskId: "task_tree_v5",
+    artifactPath: treeGlb,
+    evidence: "Cropped pine from primary reference",
+    referenceCrop: { sourceReference: "reference", cropBox: [0.74, 0.43, 0.86, 0.57], cropPath: treeCrop },
+  });
+  assert.equal(treeStrat.isError, undefined, JSON.stringify(treeStrat.content));
+
+  const sAfterStrat = await poll(sceneId);
+  const knightSha = sAfterStrat.assetStrategies.find((s: any) => s.nodeId === "knight_hero").sha256 as string;
+  const treeSha = sAfterStrat.assetStrategies.find((s: any) => s.nodeId === "pine_trees").sha256 as string;
+
+  const makeScenePy = (opts: {
+    camShiftY?: number;
+    knightScale?: [number, number, number];
+    bareCubeArch?: boolean;
+    smoothGaussianTerrain?: boolean;
+    blockingRidgeHeight?: number;
+  }) => `
+import math, bpy, bmesh
+from mathutils import Vector
+
+scene = bpy.context.scene
+scene.render.resolution_x = 160
+scene.render.resolution_y = 120
+for obj in list(bpy.data.objects):
+    bpy.data.objects.remove(obj, do_unlink=True)
+for col in list(bpy.data.collections):
+    bpy.data.collections.remove(col)
+
+# Camera
+cd = bpy.data.cameras.new("MainCam")
+cd.lens = 35.0
+cd.shift_y = ${opts.camShiftY ?? 0.0}
+cam = bpy.data.objects.new("MainCam", cd)
+scene.collection.objects.link(cam)
+cam.location = (0.0, -28.0, 6.0)
+cam.rotation_euler = (Vector((0.0, 0.0, 5.0)) - cam.location).to_track_quat("-Z", "Y").to_euler()
+scene.camera = cam
+
+# Linked procedural node material on Terrain (Noise -> ColorRamp -> Principled BSDF, diffuse_color left at default 0.8!)
+tmat = bpy.data.materials.new("ProceduralMeadowMat")
+tmat.use_nodes = True
+nt = tmat.node_tree
+bsdf = nt.nodes.get("Principled BSDF")
+ramp = nt.nodes.new("ShaderNodeValToRGB")
+ramp.color_ramp.elements[0].color = (0.12, 0.65, 0.18, 1.0)
+ramp.color_ramp.elements[1].color = (0.24, 0.82, 0.22, 1.0)
+nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+
+# 100m x 100m large-scale terrain (>= 80m span, >= 4m relief)
+bm_t = bmesh.new()
+N = 85
+for iy in range(N):
+    vy = -26.0 + 100.0 * (iy / (N - 1))
+    for ix in range(N):
+        vx = -50.0 + 100.0 * (ix / (N - 1))
+        base_z = 5.0 * math.exp(-((vx / 35.0) ** 2 + ((vy - 10.0) / 35.0) ** 2))
+        if ${opts.smoothGaussianTerrain ? "False" : "True"}:
+            # Multi-frequency sharp rock ridges so crisp edge ratio >= 1.5%
+            ridge = 0.85 * abs(math.sin(vx * 0.9) * math.cos(vy * 0.9)) + (0.45 if (ix + iy) % 5 == 0 else 0.0)
+            base_z += ridge
+        if ${opts.blockingRidgeHeight ?? 0} > 0 and -12.0 <= vy <= -4.0 and -16.0 <= vx <= 16.0:
+            base_z = ${opts.blockingRidgeHeight ?? 0} + (0.4 if ix % 2 == 0 else 0.0)
+        bm_t.verts.new((vx, vy, base_z - 2.0))
+bm_t.verts.ensure_lookup_table()
+for iy in range(N - 1):
+    for ix in range(N - 1):
+        v0 = bm_t.verts[iy * N + ix]
+        v1 = bm_t.verts[iy * N + ix + 1]
+        v2 = bm_t.verts[(iy + 1) * N + ix + 1]
+        v3 = bm_t.verts[(iy + 1) * N + ix]
+        bm_t.faces.new((v0, v1, v2, v3))
+tmesh = bpy.data.meshes.new("Meadow_Terrain_Mesh")
+bm_t.to_mesh(tmesh)
+bm_t.free()
+for p in tmesh.polygons:
+    p.use_smooth = True
+tobj = bpy.data.objects.new("Meadow_Terrain", tmesh)
+tobj["scene_node_id"] = "meadow_terrain"
+tobj.data.materials.append(tmat)
+scene.collection.objects.link(tobj)
+
+# Architecture: citadel_walls & citadel_keep
+if ${opts.bareCubeArch ? "True" : "False"}:
+    bpy.ops.mesh.primitive_cube_add(size=8.0, location=(0.0, 4.0, 5.0))
+    w = bpy.context.active_object
+    w.name = "Citadel_Wall_Main"
+    w["scene_node_id"] = "citadel_walls"
+else:
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 4.0, 3.2))
+    w = bpy.context.active_object
+    w.name = "Citadel_Wall_Main"
+    w.scale = (12.0, 2.0, 8.2)
+    w["scene_node_id"] = "citadel_walls"
+    bev = w.modifiers.new("Bevel", "BEVEL")
+    bev.width = 0.08
+    bev.segments = 3
+    sub = w.modifiers.new("Subd", "SUBSURF")
+    sub.levels = 2
+    sub.render_levels = 2
+    for side, nm in ((-6.5, "Citadel_Tower_L"), (6.5, "Citadel_Tower_R")):
+        bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=2.0, depth=10.5, location=(side, 3.5, 4.2))
+        tw = bpy.context.active_object
+        tw.name = nm
+        tw["scene_node_id"] = "citadel_walls"
+
+bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=2.2, depth=6.0, location=(0.0, 5.0, 9.5))
+kb = bpy.context.active_object
+kb.name = "Citadel_Keep_Body"
+kb["scene_node_id"] = "citadel_keep"
+kb_bev = kb.modifiers.new("Bevel", "BEVEL")
+kb_bev.width = 0.08
+kb_bev.segments = 2
+bpy.ops.mesh.primitive_cone_add(vertices=24, radius1=2.6, depth=4.2, location=(0.0, 5.0, 14.2))
+ks = bpy.context.active_object
+ks.name = "Citadel_Keep_Spire"
+ks["scene_node_id"] = "citadel_keep"
+
+# Provider knight_hero
+pre = {o.as_pointer() for o in bpy.data.objects}
+bpy.ops.import_scene.gltf(filepath=${JSON.stringify(knightGlb)})
+k_objs = [o for o in bpy.data.objects if o.as_pointer() not in pre]
+k_root = bpy.data.objects.new("Knight_Root", None)
+k_root["scene_node_id"] = "knight_hero"
+k_root["provider_task_id"] = "task_knight_v5"
+k_root["provider_asset_sha256"] = ${JSON.stringify(knightSha)}
+k_root.location = (-4.8, -16.0, 1.2)
+k_root.scale = ${JSON.stringify(opts.knightScale ?? [1.5, 1.5, 1.5])}
+scene.collection.objects.link(k_root)
+for ko in k_objs:
+    ko["scene_node_id"] = "knight_hero"
+    ko["provider_task_id"] = "task_knight_v5"
+    ko["provider_asset_sha256"] = ${JSON.stringify(knightSha)}
+    if ko.parent is None:
+        ko.parent = k_root
+
+# Provider prototype pine_trees
+pre = {o.as_pointer() for o in bpy.data.objects}
+bpy.ops.import_scene.gltf(filepath=${JSON.stringify(treeGlb)})
+t_objs = [o for o in bpy.data.objects if o.as_pointer() not in pre]
+pcol = bpy.data.collections.new("PineProtoCol")
+for to in t_objs:
+    for c in list(to.users_collection):
+        c.objects.unlink(to)
+    pcol.objects.link(to)
+    to["scene_node_id"] = "pine_trees"
+    to["provider_task_id"] = "task_tree_v5"
+    to["provider_asset_sha256"] = ${JSON.stringify(treeSha)}
+pinst = bpy.data.objects.new("Pine_Inst_0", None)
+pinst.instance_type = "COLLECTION"
+pinst.instance_collection = pcol
+pinst.location = (9.5, -2.0, 3.2)
+pinst.scale = (2.2, 2.2, 2.2)
+pinst["scene_node_id"] = "pine_trees"
+pinst["provider_task_id"] = "task_tree_v5"
+pinst["provider_asset_sha256"] = ${JSON.stringify(treeSha)}
+scene.collection.objects.link(pinst)
+
+# Procedural scatter flower_carpet (NO scene_asset_strategy required!)
+fcol = bpy.data.collections.new("ProcFlowerCol")
+bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.45, location=(0, 0, 0))
+fproto = bpy.context.active_object
+fproto.name = "FlowerClusterProto"
+for c in list(fproto.users_collection):
+    c.objects.unlink(fproto)
+fcol.objects.link(fproto)
+for idx, fx in enumerate((-6.0, -2.0, 2.0, 6.0)):
+    fi = bpy.data.objects.new(f"Flower_Inst_{idx}", None)
+    fi.instance_type = "COLLECTION"
+    fi.instance_collection = fcol
+    fi.location = (fx, -20.0, 0.2)
+    fi["scene_node_id"] = "flower_carpet"
+    scene.collection.objects.link(fi)
+
+sun_d = bpy.data.lights.new("Sun", "SUN")
+sun_d.energy = 3.0
+sun = bpy.data.objects.new("Sun", sun_d)
+scene.collection.objects.link(sun)
+`;
+
+  // Guard 1: Camera shift_y cheating -> rejected & rolled back!
+  await call("scene_edit", { sceneId, code: makeScenePy({ camShiftY: 0.21 }) });
+  const shiftFail = await poll(sceneId, "failed");
+  assert.match(shiftFail.job.error, /Camera intrinsics violation/);
+  assert.equal(shiftFail.iteration, 0);
+
+  // Guard 2: Anisotropic Provider GLB stretching -> rejected & rolled back!
+  await call("scene_edit", { sceneId, code: makeScenePy({ knightScale: [2.4, 1.0, 1.0] }) });
+  const stretchFail = await poll(sceneId, "failed");
+  assert.match(stretchFail.job.error, /Provider asset scale distortion/);
+  assert.equal(stretchFail.iteration, 0);
+
+  // Guard 3: Bare primitive cube on procedural_architecture -> rejected & rolled back!
+  await call("scene_edit", { sceneId, code: makeScenePy({ bareCubeArch: true }) });
+  const archFail = await poll(sceneId, "failed");
+  assert.match(archFail.job.error, /Procedural architecture detail violation/);
+  assert.equal(archFail.iteration, 0);
+
+  // Guard 4: Smooth low-frequency Gaussian mound on 100m terrain -> rejected & rolled back!
+  await call("scene_edit", { sceneId, code: makeScenePy({ smoothGaussianTerrain: true }) });
+  const terrainFail = await poll(sceneId, "failed");
+  assert.match(terrainFail.job.error, /Terrain detail violation/);
+  assert.equal(terrainFail.iteration, 0);
+
+  // Guard 5: Foreground terrain ridge burying citadel lower half -> measured as Terrain occlusion violation + linked procedural green Workbench color verified!
+  await call("scene_edit", { sceneId, code: makeScenePy({ blockingRidgeHeight: 12.5 }) });
+  const buriedEdit = await poll(sceneId);
+  const buriedMeas = buriedEdit.inspection.summary.referenceMeasurements as any[];
+  const wallsBuried = buriedMeas.find((m) => m.id === "chk_walls_sil")!;
+  assert.equal(wallsBuried.status, "failed");
+  assert.match(wallsBuried.reason ?? "", /Terrain occlusion violation/);
+
+  // Verify linked ColorRamp procedural grass material rendered GREEN (not gray 204,204,204) in Workbench textured preview!
+  const texPreviewPath = join(root, ".canova/runs", sceneId, "renders/iteration-1-textured-reference.png");
+  const texPng = PNG.sync.read(await readFile(texPreviewPath));
+  let greenDominantPixels = 0;
+  for (let i = 0; i < texPng.data.length; i += 4) {
+    const r = texPng.data[i]!, g = texPng.data[i + 1]!, b = texPng.data[i + 2]!;
+    if (g > r + 25 && g > b + 25) greenDominantPixels++;
+  }
+  assert.ok(greenDominantPixels > 200, `Expected linked ColorRamp terrain to render green in Workbench preview, got ${greenDominantPixels} green pixels`);
+
+  // Clean iteration 2 without blocking ridge -> citadel unoccluded!
+  const checklistAll = ["meadow_terrain", "citadel_walls", "citadel_keep", "knight_hero", "pine_trees", "flower_carpet"];
+  const failedMeasNodes = new Set(buriedMeas.filter((m) => m.status !== "passed").map((m) => m.nodeId as string));
+  const rev1 = await call("scene_review", {
+    sceneId,
+    iteration: 1,
+    inspectionId: buriedEdit.inspection.id,
+    criteria: [{ id: "citadel_fid", passed: false, evidence: "Foreground ridge buries citadel lower wall" }],
+    referenceEvidence: [{ reference: "reference", observation: "Citadel occluded by ridge", matches: false }],
+    nodeChecklist: checklistAll.map((nid) => ({
+      nodeId: nid,
+      passed: !failedMeasNodes.has(nid),
+      evidence: failedMeasNodes.has(nid) ? "Failed reference check due to ridge" : "Present",
+      ...(failedMeasNodes.has(nid) ? { correction: "Lower blocking foreground ridge and adjust layout" } : {}),
+    })),
+    observations: [{
+      criterionId: "citadel_fid", nodeId: "citadel_walls", referenceView: "reference",
+      target: "Unoccluded citadel wall", actual: "Buried behind ridge", evidence: "Terrain occlusion violation",
+      sceneEvidence: wallsBuried.reason,
+      reason: "Foreground ridge too high",
+      correction: "Lower foreground terrain ridge",
+      acceptance: "Citadel walls fully visible above hillside",
+    }],
+    visualScore: 55,
+    regressions: [],
+    repairable: true,
+    nextAction: "Lower blocking foreground ridge",
+  });
+  assert.equal(rev1.isError, undefined, JSON.stringify(rev1.content));
+  const geomBlocked = await poll(sceneId);
+  assert.equal(geomBlocked.stage, "edit", "Terrain occlusion must block geometry exit and loop back to edit");
+  assert.equal(geomBlocked.workflowState.phase, "geometry");
+  assert.ok(geomBlocked.remainingGaps.includes("reference_check:chk_walls_sil"));
+
+  const edit2 = await call("scene_edit", { sceneId, code: makeScenePy({ blockingRidgeHeight: 0 }) });
+  assert.equal(edit2.isError, undefined, JSON.stringify(edit2.content));
+  const cleanEdit = await poll(sceneId);
+  const cleanMeas = cleanEdit.inspection.summary.referenceMeasurements as any[];
+  const wallsClean = cleanMeas.find((m) => m.id === "chk_walls_sil")!;
+  assert.ok(!(wallsClean.reason ?? "").includes("Terrain occlusion violation"), `Clean terrain should not occlude citadel: ${JSON.stringify(wallsClean)}`);
+
+  return {
+    sceneId,
+    cameraShiftGuardVerified: true,
+    anisotropicScaleGuardVerified: true,
+    proceduralArchComplexityGuardVerified: true,
+    fractalTerrainGuardVerified: true,
+    terrainOcclusionGuardVerified: true,
+    linkedNodeWorkbenchColorVerified: greenDominantPixels,
+  };
+}
+
+export async function testLocalGlobalFidelityV6Pipeline(
+  call: (name: string, args: Record<string, unknown>) => Promise<CallToolResult>,
+  poll: (id: string, expectStatus?: "done" | "failed") => Promise<any>,
+  _blender: BlenderClient,
+  root: string,
+): Promise<Record<string, unknown>> {
+  const dir = join(root, "local-global-fidelity-v6");
+  await mkdir(dir, { recursive: true });
+  const ref1Path = join(dir, "ref1-valley.png");
+  const ref2Path = join(dir, "ref2-overhead.png");
+  const png1 = new PNG({ width: 160, height: 120 });
+  const png2 = new PNG({ width: 160, height: 120 });
+  for (let y = 0; y < 120; y++) {
+    for (let x = 0; x < 160; x++) {
+      const idx = (y * 160 + x) * 4;
+      png1.data[idx] = y > 55 ? 85 : 135;
+      png1.data[idx + 1] = y > 55 ? 165 : 190;
+      png1.data[idx + 2] = y > 55 ? 75 : 230;
+      png1.data[idx + 3] = 255;
+      png2.data[idx] = 110; png2.data[idx + 1] = 155; png2.data[idx + 2] = 95; png2.data[idx + 3] = 255;
+    }
+  }
+  await writeFile(ref1Path, PNG.sync.write(png1));
+  await writeFile(ref2Path, PNG.sync.write(png2));
+
+  const created = await call("scene_create", {
+    prompt: "复刻如图山谷城堡与花海（双视角：平视与高空俯视）",
+    references: [
+      { local_path: ref1Path, attachmentNumber: 1, label: "Primary eye-level valley view" },
+      { local_path: ref2Path, attachmentNumber: 2, label: "Overhead courtyard view" },
+    ],
+  });
+  assert.equal(created.isError, undefined, JSON.stringify(created.content));
+  const sceneId = created.structuredContent!.id as string;
+  await poll(sceneId);
+
+  const planRes = await call("scene_plan", {
+    sceneId,
+    summary: "Local asset fidelity in geometry, global alignment & terrain/scatter tuning in composition",
+    criteria: [{ id: "v6_fid", description: "Local and global fidelity aligned before user confirmation", severity: "blocker" }],
+    steps: ["Verify local assets via local_crops, then verify global alignment via alignment"],
+    visualThreshold: 80,
+    referenceConsistency: "primary_anchored",
+    referenceAnchors: [
+      { id: "anc_castle", description: "Castle", targetBox: [0.24, 0.14, 0.76, 0.56] },
+      { id: "anc_hill", description: "Valley", targetBox: [0.0, 0.44, 1.0, 1.0] },
+    ],
+    referenceInventory: [
+      {
+        reference: "reference",
+        elements: [
+          { id: "e_hill", label: "Valley Hillside", layer: "midground", targetBox: [0.0, 0.44, 1.0, 1.0], visualTraits: "Smooth grassy valley with ridges", nodeId: "meadow_terrain" },
+          { id: "e_walls", label: "Citadel Ring Wall", layer: "midground", targetBox: [0.24, 0.22, 0.76, 0.56], visualTraits: "Crenelated stone ring wall", nodeId: "citadel_walls", distinctIdentity: true },
+          { id: "e_keep", label: "Keep Spire", layer: "midground", targetBox: [0.42, 0.14, 0.58, 0.36], visualTraits: "Conical spire tower", nodeId: "citadel_keep", distinctIdentity: true },
+          { id: "e_flowers", label: "Near Flowers", layer: "foreground", targetBox: [0.0, 0.70, 1.0, 1.0], visualTraits: "Low wildflower carpet", nodeId: "flower_carpet" },
+        ],
+      },
+      {
+        reference: "reference-2",
+        elements: [
+          { id: "e2_walls", label: "Overhead Ring Wall", layer: "midground", targetBox: [0.20, 0.15, 0.80, 0.85], visualTraits: "Ring wall enclosing open grassy courtyard", nodeId: "citadel_walls", distinctIdentity: true },
+        ],
+      },
+    ],
+    referenceChecks: [
+      { id: "chk_r1_hill_sil", kind: "silhouette", reference: "reference", nodeId: "meadow_terrain", targetPolygon: [[0.0, 0.46], [1.0, 0.46], [1.0, 1.0], [0.0, 1.0]], tolerance: 0.52 },
+      { id: "chk_r1_walls_sil", kind: "silhouette", reference: "reference", nodeId: "citadel_walls", targetPolygon: [[0.26, 0.61], [0.26, 0.36], [0.44, 0.36], [0.44, 0.14], [0.56, 0.14], [0.56, 0.36], [0.74, 0.36], [0.74, 0.61]], tolerance: 0.45 },
+      { id: "chk_r1_keep_sil", kind: "silhouette", reference: "reference", nodeId: "citadel_keep", targetPolygon: [[0.43, 0.46], [0.44, 0.22], [0.50, 0.13], [0.56, 0.22], [0.57, 0.46]], tolerance: 0.62 },
+      { id: "chk_r1_flowers_box", kind: "box", reference: "reference", nodeId: "flower_carpet", targetBox: [0.12, 0.72, 0.88, 0.84], tolerance: 0.22 },
+      { id: "chk_r2_overhead_box", kind: "box", reference: "reference-2", nodeId: "citadel_walls", targetBox: [0.22, 0.18, 0.78, 0.80], tolerance: 0.28 },
+    ],
+    graph: [
+      { id: "meadow_terrain", label: "Terrain", kind: "object", parentId: null, blenderObjectNames: ["Meadow_Terrain"], description: "Smooth U-valley", sceneRole: "terrain" },
+      { id: "citadel_walls", label: "Ring Wall", kind: "object", parentId: null, blenderObjectNames: ["Wall_N", "Wall_S", "Wall_E", "Wall_W"], description: "Hollow ring wall exposing courtyard", sceneRole: "architecture" },
+      { id: "citadel_keep", label: "Keep", kind: "part", parentId: "citadel_walls", blenderObjectNames: ["Keep_Tower", "Keep_Roof"], description: "Keep", sceneRole: "architecture" },
+      { id: "flower_carpet", label: "Flowers", kind: "object", parentId: null, blenderObjectNames: ["Flower_Inst_0"], description: "Low flower clusters", sceneRole: "scatter_layer" },
+    ],
+    assets: [
+      { nodeId: "meadow_terrain", kind: "structure", reason: "Continuous terrain" },
+      { nodeId: "citadel_walls", kind: "procedural_architecture", reason: "Ring walls" },
+      { nodeId: "citadel_keep", kind: "procedural_architecture", reason: "Keep" },
+      { nodeId: "flower_carpet", kind: "procedural_scatter", reason: "Near flowers" },
+    ],
+    workflow: {
+      stages: [
+        { name: "geometry", criterionIds: ["v6_fid"], budget: 2 },
+        { name: "composition", criterionIds: ["v6_fid"], budget: 2 },
+        { name: "final", criterionIds: ["v6_fid"], budget: 1 },
+      ],
+    },
+  });
+  assert.equal(planRes.isError, undefined, JSON.stringify(planRes.content));
+
+  const planRev = await call("scene_plan_review", {
+    sceneId,
+    checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "OK" })),
+    referenceEvidence: [
+      { reference: "reference", observation: "Eye-level castle on valley slope" },
+      { reference: "reference-2", observation: "Overhead view into open grassy courtyard" },
+    ],
+  });
+  assert.equal(planRev.isError, undefined, JSON.stringify(planRev.content));
+
+  const buildV6ScenePy = (opts: {
+    cantileverSlab?: boolean;
+    flatShadedTerrain?: boolean;
+    giantSpikes?: boolean;
+  }) => `
+import math, bpy, bmesh
+from mathutils import Vector
+
+scene = bpy.context.scene
+scene.render.resolution_x = 160
+scene.render.resolution_y = 120
+for obj in list(bpy.data.objects):
+    bpy.data.objects.remove(obj, do_unlink=True)
+for col in list(bpy.data.collections):
+    bpy.data.collections.remove(col)
+
+# Camera 1 (eye-level) & Camera 2 (high-angle overhead looking down into hollow courtyard!)
+c1d = bpy.data.cameras.new("Reference Camera 1")
+c1d.lens = 35.0
+c1 = bpy.data.objects.new("Reference Camera 1", c1d)
+scene.collection.objects.link(c1)
+c1.location = (0.0, -28.0, 6.2)
+c1.rotation_euler = (Vector((0.0, 2.0, 4.8)) - c1.location).to_track_quat("-Z", "Y").to_euler()
+scene.camera = c1
+
+c2d = bpy.data.cameras.new("Reference Camera 2")
+c2d.lens = 35.0
+c2 = bpy.data.objects.new("Reference Camera 2", c2d)
+scene.collection.objects.link(c2)
+c2.location = (0.0, -10.0, 26.0)
+c2.rotation_euler = (Vector((0.0, 4.0, 2.0)) - c2.location).to_track_quat("-Z", "Y").to_euler()
+
+# 100m x 100m terrain with ridges
+bm_t = bmesh.new()
+N = 85
+for iy in range(N):
+    vy = -30.0 + 100.0 * (iy / (N - 1))
+    for ix in range(N):
+        vx = -50.0 + 100.0 * (ix / (N - 1))
+        bz = 4.6 * math.exp(-((vx / 38.0) ** 2 + ((vy - 6.0) / 38.0) ** 2))
+        bz += 0.8 * abs(math.sin(vx * 0.9) * math.cos(vy * 0.9))
+        bm_t.verts.new((vx, vy, bz - 2.0))
+bm_t.verts.ensure_lookup_table()
+for iy in range(N - 1):
+    for ix in range(N - 1):
+        bm_t.faces.new((bm_t.verts[iy * N + ix], bm_t.verts[iy * N + ix + 1], bm_t.verts[(iy + 1) * N + ix + 1], bm_t.verts[(iy + 1) * N + ix]))
+tm = bpy.data.meshes.new("Meadow_Terrain_Mesh")
+bm_t.to_mesh(tm)
+bm_t.free()
+if not ${opts.flatShadedTerrain ? "True" : "False"}:
+    for p in tm.polygons:
+        p.use_smooth = True
+tobj = bpy.data.objects.new("Meadow_Terrain", tm)
+tobj["scene_node_id"] = "meadow_terrain"
+scene.collection.objects.link(tobj)
+
+# Hollow rectangular ring wall (exposing Meadow_Terrain inside courtyard in overhead Cam 2!)
+for nm, loc, scl in (
+    ("Wall_S", (0.0, -2.0, 4.2), (14.0, 1.4, 5.5)),
+    ("Wall_N", (0.0, 10.0, 4.2), (14.0, 1.4, 5.5)),
+    ("Wall_W", (-6.5, 4.0, 4.2), (1.4, 11.0, 5.5)),
+    ("Wall_E", (6.5, 4.0, 4.2), (1.4, 11.0, 5.5)),
+):
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=loc)
+    w = bpy.context.active_object
+    w.name = nm
+    w.scale = scl
+    w["scene_node_id"] = "citadel_walls"
+    sub = w.modifiers.new("Sub", "SUBSURF")
+    sub.levels = 2
+    sub.render_levels = 2
+
+if ${opts.cantileverSlab ? "True" : "False"}:
+    # Simulate create_grid(size=1.0) * 38m bug -> 76m x 68m floating slab slicing walls!
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 4.0, 4.5))
+    slab = bpy.context.active_object
+    slab.name = "Courtyard_Lawn_Bug"
+    slab.scale = (76.0, 68.0, 0.5)
+    slab["scene_node_id"] = "citadel_walls"
+
+bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.8, depth=5.5, location=(0.0, 8.5, 8.5))
+kt = bpy.context.active_object
+kt.name = "Keep_Tower"
+kt["scene_node_id"] = "citadel_keep"
+bev = kt.modifiers.new("Bev", "BEVEL")
+bev.width = 0.08
+bpy.ops.mesh.primitive_cone_add(vertices=24, radius1=2.2, depth=3.8, location=(0.0, 8.5, 13.0))
+kr = bpy.context.active_object
+kr.name = "Keep_Roof"
+kr["scene_node_id"] = "citadel_keep"
+
+# Procedural flower scatter
+fcol = bpy.data.collections.new("V6FlowerCol")
+bpy.ops.mesh.primitive_cone_add(vertices=8, radius1=0.25, depth=${opts.giantSpikes ? "0.8" : "0.28"}, location=(0, 0, 0))
+fp = bpy.context.active_object
+fp.name = "FlowerBladeProto"
+for c in list(fp.users_collection):
+    c.objects.unlink(fp)
+fcol.objects.link(fp)
+for idx, fx in enumerate((-6.0, -2.0, 2.0, 6.0)):
+    fi = bpy.data.objects.new(f"Flower_Inst_{idx}", None)
+    fi.instance_type = "COLLECTION"
+    fi.instance_collection = fcol
+    fi.location = (fx, -12.0, 2.1)
+    fi.scale = ${opts.giantSpikes ? "(2.4, 2.4, 2.4)" : "(1.0, 1.0, 1.0)"}
+    fi["scene_node_id"] = "flower_carpet"
+    scene.collection.objects.link(fi)
+
+sun_d = bpy.data.lights.new("Sun", "SUN")
+sun_d.energy = 3.0
+sun = bpy.data.objects.new("Sun", sun_d)
+scene.collection.objects.link(sun)
+`;
+
+  // 1a. Floating cantilever slab bug -> MUST fail and roll back!
+  await call("scene_edit", { sceneId, code: buildV6ScenePy({ cantileverSlab: true }) });
+  const slabErr = await poll(sceneId, "failed");
+  assert.match(slabErr.job.error, /Procedural architecture slab anomaly/i);
+
+  // 1b. Flat-shaded origami terrain -> MUST fail and roll back!
+  await call("scene_edit", { sceneId, code: buildV6ScenePy({ flatShadedTerrain: true }) });
+  const shadeErr = await poll(sceneId, "failed");
+  assert.match(shadeErr.job.error, /Terrain shading violation/i);
+
+  // 1c. Giant 1.92m grass spikes -> MUST fail and roll back!
+  await call("scene_edit", { sceneId, code: buildV6ScenePy({ giantSpikes: true }) });
+  const spikeErr = await poll(sceneId, "failed");
+  assert.match(spikeErr.job.error, /Procedural scatter scale violation/i);
+
+  // 2. Clean build -> overhead Cam 2 sees courtyard terrain inside hollow ring walls WITHOUT false terrainOcclusion!
+  await call("scene_edit", { sceneId, code: buildV6ScenePy({}) });
+  const cleanGeom = await poll(sceneId);
+  const meas = cleanGeom.inspection.summary.referenceMeasurements as any[];
+  const overheadCheck = meas.find((m) => m.id === "chk_r2_overhead_box")!;
+  assert.ok(!(overheadCheck.reason ?? "").includes("Terrain occlusion violation"), `Overhead view must not falsely trigger terrain occlusion: ${JSON.stringify(overheadCheck)}`);
+
+  // 3. Inspect local_crops -> advances geometry -> in composition, discrete architecture mesh is frozen while terrain & scatter remain tunable!
+  const cropsPanel = await call("scene_get", { sceneId, images: "local_crops" });
+  assert.equal(cropsPanel.isError, undefined, JSON.stringify(cropsPanel.content));
+
+  const checklistPass = ["meadow_terrain", "citadel_walls", "citadel_keep", "flower_carpet"].map((nodeId) => ({
+    nodeId,
+    passed: true,
+    evidence: "Verified in 1:1 local_crops",
+  }));
+  const revGeom = await call("scene_review", {
+    sceneId,
+    iteration: 1,
+    inspectionId: cleanGeom.inspection.id,
+    nodeChecklist: checklistPass,
+    criteria: [{ id: "v6_fid", passed: true, evidence: "Local assets verified" }],
+    referenceEvidence: [
+      { reference: "reference", matches: true, observation: "Local assets match" },
+      { reference: "reference-2", matches: true, observation: "Overhead ring wall matches" },
+    ],
+    observations: [{
+      criterionId: "v6_fid", nodeId: "citadel_walls", referenceView: "reference",
+      target: "Ring wall", actual: "Matched", evidence: "local_crops", sceneEvidence: "Wall_S",
+    }],
+    visualScore: 88,
+    regressions: [],
+    repairable: false,
+    nextAction: "Proceed to global composition",
+  });
+  assert.equal(revGeom.isError, undefined, JSON.stringify(revGeom.content));
+  assert.equal((revGeom.structuredContent as any).workflowState.phase, "composition");
+
+  // 4a. Mutating discrete architecture mesh in composition -> MUST fail Stage scope violation!
+  await call("scene_edit", {
+    sceneId,
+    code: `
+import bpy
+bpy.data.objects["Wall_S"].data.vertices[0].co.z += 1.5
+`,
+  });
+  const archTamperErr = await poll(sceneId, "failed");
+  assert.match(archTamperErr.job.error, /Stage scope violation: composition changed frozen geometry/);
+
+  // 4b. Tuning continuous Meadow_Terrain vertices and adding a Flower_Inst_Extra scatter Empty in composition -> MUST succeed!
+  await call("scene_edit", {
+    sceneId,
+    code: `
+import bpy
+tm = bpy.data.objects["Meadow_Terrain"].data
+for v in tm.vertices[:20]:
+    v.co.z += 0.15
+tm.update()
+fcol = bpy.data.collections["V6FlowerCol"]
+extra = bpy.data.objects.new("Flower_Inst_Extra", None)
+extra.instance_type = "COLLECTION"
+extra.instance_collection = fcol
+extra.location = (0.0, -12.0, 2.1)
+extra["scene_node_id"] = "flower_carpet"
+bpy.context.scene.collection.objects.link(extra)
+`,
+  });
+  const tunedComp = await poll(sceneId);
+  assert.equal(tunedComp.iteration, 2, "Tuning terrain relief and scatter density in composition must succeed");
+
+  // 4c. Inspect global alignment overlays -> submit passing composition review -> enters awaiting_review (confirmation)!
+  const align1 = await call("scene_get", { sceneId, images: "alignment", referenceName: "reference" });
+  assert.equal(align1.isError, undefined, JSON.stringify(align1.content));
+  const align2 = await call("scene_get", { sceneId, images: "alignment", referenceName: "reference-2" });
+  assert.equal(align2.isError, undefined, JSON.stringify(align2.content));
+
+  const revComp = await call("scene_review", {
+    sceneId,
+    iteration: 2,
+    inspectionId: tunedComp.inspection.id,
+    nodeChecklist: checklistPass,
+    criteria: [{ id: "v6_fid", passed: true, evidence: "Global composition aligned in both views" }],
+    referenceEvidence: [
+      { reference: "reference", matches: true, observation: "Primary global alignment verified" },
+      { reference: "reference-2", matches: true, observation: "Overhead global alignment verified" },
+    ],
+    referenceAlignment: [
+      { id: "anc_castle", renderBox: [0.24, 0.14, 0.76, 0.56], evidence: "Castle aligned" },
+      { id: "anc_hill", renderBox: [0.0, 0.46, 1.0, 1.0], evidence: "Valley aligned" },
+    ],
+    observations: [{
+      criterionId: "v6_fid", nodeId: "meadow_terrain", referenceView: "reference",
+      target: "Valley & castle global composition", actual: "Aligned", evidence: "alignment", sceneEvidence: "Meadow_Terrain",
+    }],
+    visualScore: 91,
+    regressions: [],
+    repairable: false,
+    nextAction: "Present clean composition to user for confirmation",
+  });
+  assert.equal(revComp.isError, undefined, JSON.stringify(revComp.content));
+  const readyForUser = await poll(sceneId);
+  assert.equal(readyForUser.stage, "awaiting_review", "Main scene must pause for user confirmation ONLY after local + global checks pass");
+  assert.equal(readyForUser.workflowState.pendingDecision, undefined);
+  assert.equal(readyForUser.workflowState.presentation.purpose, "confirmation");
+
+  const userApprove = await call("scene_review_decision", { sceneId, approved: true });
+  assert.equal(userApprove.isError, undefined, JSON.stringify(userApprove.content));
+  assert.equal((userApprove.structuredContent as any).workflowState.phase, "final");
+
+  return {
+    sceneId,
+    slabAnomalyGuardVerified: true,
+    terrainSmoothGuardVerified: true,
+    scatterScaleGuardVerified: true,
+    overheadCourtyardNoFalseOcclusionVerified: true,
+    compositionMutableTerrainAndScatterVerified: true,
+    userConfirmationGateVerified: true,
+  };
+}

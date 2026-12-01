@@ -1,0 +1,112 @@
+# Freeze and verify a scene plan
+
+Read before submitting or verifying `scene_plan`. Use the selected interpretation
+and existing user decisions as the target. Keep the scene's stored reference
+roles, upload numbering and paired camera names.
+
+## Graph and construction routes
+
+Give every graph node a stable ID, parent, kind, label, description and direct
+Blender object names. Every plan requires `graph` and `assets`; full reconstruction
+also requires ordered `workflow` stages ending in final. Set independent
+`relations` for new multi-object plans, or `[]` when no inter-object constraint
+is needed. `parentId` owns hierarchy, not independent constraints.
+
+Route every non-group node through the asset workflow:
+
+| Topology | Route |
+| --- | --- |
+| Organic or curved standalone hero item | `object`, through a discovered 3D Provider |
+| Multi-part building or architectural shell | `procedural_architecture`, Blender multi-mesh and modifiers |
+| Distinctive repeated discrete asset | `prototype`, Provider plus Collection Instances |
+| Dense ground cover | `procedural_scatter`, procedural clusters or Geometry Nodes |
+| Continuous terrain, environment field or attached trim | `structure`; inspected existing geometry uses `existing` |
+
+Do not merge distinct subjects into one omnibus node or prototype. Large
+buildings occupying at least 8% of the image need distinctive child `part`
+nodes. Use the asset reference for Provider discovery, reference crops, approval
+and import requirements; use Blender code guidance for execution thresholds.
+The service bundles no Provider or credentials.
+
+## Observable targets and stages
+
+Freeze the target, 1–12 observable criteria with unique IDs and severities,
+bounded implementation steps and a visual threshold from 0 to 100.
+For reconstruction, order geometry → composition → `materials_base` →
+`lighting_base` → `appearance` → final; composition user confirmation cannot
+be disabled. Read [appearance workflow](appearance-workflow.md) for basic
+materials, basic lighting and joint refinement. Example finite budgets are
+5, 3, 2, 2, 3 and 2 rounds respectively, applied to the whole scene.
+New appearance plans include all three appearance stages and at least one
+observable `scope: "global"` criterion; final covers every criterion.
+
+Geometry and composition criteria test shape, dimensions, placement, occlusion
+and camera in gray evidence. Material/color and lighting criteria use appearance
+renders. Give defining features their own criteria and include them in
+composition when framing can change their visibility. Describe a requested
+lighting effect by its visible result and the camera showing it. Add earlier
+structural criteria only for geometry it depends on, such as an opening or lamp
+face; tune illumination in `lighting_base` and refine material/light response
+together in `appearance`. Identify semantic part regions independently of
+lighting; inspect neutral material diagnostics and intended scene lighting.
+
+The first edit builds every major subject, ground, basic lighting and every
+named `referenceCameras` camera in one recognizable blockout. Fit each camera to
+its paired image, keep camera 1 active and preserve camera names. Later edits
+refine bounded parts without deleting the complete composition.
+
+## Image reconstruction
+
+For the primary image, freeze 2–8 major `referenceAnchors` as normalized
+`[left, top, right, bottom]` boxes, including the main subject and defining
+foreground/background regions. Measure from the original image. Camera
+distance and subject size are separate targets. Change a target only for an
+explicit user-requested departure and record its scope.
+
+For multi-view reconstruction, use `strict_euclidean` when the views are exact
+captures of one rigid space, or `primary_anchored` for compatible concept views
+with perspective drift. The latter scales auxiliary tolerances by 1.5; it does
+not resolve structural conflicts.
+
+For multi-subject reconstruction with at least five non-group nodes, scan
+foreground, midground and background independently per view and freeze
+`referenceInventory`: `targetBox`, selected `visualTraits`, `distinctIdentity`
+and `nodeId`. Unique characters, signs, storefronts and landmarks require
+distinct identities. Record exact counts or text only when observed or explicitly
+decided; do not convert a hidden total or uncertain reading into a fact.
+
+Bind `referenceChecks` before freezing the plan. Use silhouette/box masks for
+each paired view and every prominent foreground/midground inventory element
+occupying at least 2% of the frame. Separate prominent prototype instances with
+distinct `objectName` targets. Prominent architecture and primary terrain
+occupying at least 35% need silhouette contours, not only boxes. Optional
+point/edge checks supplement masks. Landmarks must remain parented to their
+actual geometry; never slide an Empty to simulate alignment.
+
+Include auxiliary-view spatial criteria for compatible shared objects and
+planes. Keep original observations and excluded conflicts distinguishable in
+the interpretation handoff; selected traits and measurements must describe one
+constructible target. Plan final GLB loading and viewer verification separately
+from `scene_review`.
+
+## Independent plan verification
+
+After every successful `scene_plan`, including corrected resubmissions with the
+same node IDs, call `scene_plan_review` before generation or further edits.
+Inspect the latest stored plan in a separate read-only pass. Use an authorized
+read-only subagent when available; otherwise perform the pass sequentially.
+
+Check `coverage`, `hierarchy`, `spatial` and `stage_checklists`, each with concrete
+evidence. Re-scan every original reference independently of the old inventory
+for omitted or merged subjects, parts, counts, text and spatial relationships.
+Check participant roles, world axes, tolerances, criterion bindings, wall
+planes, depth and occlusion. Verify that resolved conflicts were transferred to
+the stored target, not reintroduced as contradictory requirements.
+
+List actual omissions in `unmappedVisualElements` and mark `coverage` false.
+Explain deliberately excluded conflicting features in `referenceEvidence`;
+do not disguise an omission as a resolved conflict. Include one observation per
+stored reference asset. Missing or unavailable comparison and unresolved
+structural contradiction cannot pass. Failed checks return to planning; every
+updated plan needs fresh verification. Resolve all required assets only after
+this pass succeeds and before the first assembly edit.

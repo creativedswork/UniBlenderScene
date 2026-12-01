@@ -15,8 +15,9 @@ import { BlenderClient } from "../src/service/blender.js";
 import { testBoundedRevisionGuard } from "./bounded-revision.integration.js";
 import { testGuardPerformance } from "./guard-performance.integration.js";
 import { testExperienceLibrary } from "./experience.integration.js";
+import { testCoupledAppearancePipeline } from "./appearance-workflow.integration.js";
 import { prepareSpatialTrial } from "./spatial.integration.js";
-import { testOpenWorldHolonPipeline, testCameraZoneHolonAndMaskBoxAlignment, testReferenceReconstructionV3Pipeline } from "./open-world-holon.integration.js";
+import { testOpenWorldHolonPipeline, testCameraZoneHolonAndMaskBoxAlignment, testReferenceReconstructionV3Pipeline, testTopologyAssetRoutingV5Pipeline, testLocalGlobalFidelityV6Pipeline } from "./open-world-holon.integration.js";
 
 await mkdir(".canova/runs", { recursive: true });
 const root = await mkdtemp(resolve(".canova/runs/blender-integration-"));
@@ -224,12 +225,9 @@ for index, position in enumerate(((3,-6,2),(6,-2,2),(-6,-2,2),(4,4,3),(2,-2,8)),
   const mismatch = await reviewFixture({ sceneId: cameraId, iteration: composition.iteration, criteria: cameraCriteria,
     referenceAlignment: cameraAnchors.map(anchor => ({ id: anchor.id, renderBox: anchor.targetBox, evidence: "Fixture box" })),
     visualScore: 100, regressions: [], repairable: true, nextAction: "Move the paired camera to align the visible edge" });
-  assert.equal(mismatch.structuredContent!.stage, "awaiting_review");
-  const pendingCameraReview = (await poll(cameraId)).workflowState.pendingDecision;
-  assert.equal(pendingCameraReview.nextPhase, "final");
-  assert.ok(pendingCameraReview.issues.some((issue: { id: string }) => issue.id.startsWith("reference_check:")));
-  const continueCamera = await call("scene_review_decision", { sceneId: cameraId, approved: false, reviewId: pendingCameraReview.reviewId });
-  assert.equal(continueCamera.structuredContent?.stage, "edit");
+  assert.equal(mismatch.structuredContent!.stage, "edit");
+  const afterMismatch = await poll(cameraId);
+  assert.ok((afterMismatch.remainingGaps as string[]).some((id: string) => id.startsWith("reference_check:")));
 
   const created = await call("scene_create", { prompt: "Red cube on a warm floor, studio lighting." });
   const id = created.structuredContent!.id as string; await poll(id);
@@ -713,9 +711,10 @@ tree.links.new(bump.outputs['Normal'], pbr.inputs['Normal'])
   assert.equal(applied.appearanceSearch, undefined);
   assert.ok(applied.summary.objects.some((object: { materials: string[] }) => object.materials.includes("Pool with procedural ripples")));
   await poll(stagedId);await reviewFixture(stagedReview(3));
-  await call("scene_edit", { sceneId: stagedId, tweaks: [roughness] });
-  assert.match((await poll(stagedId,"failed")).error,/frozen materials/);
+  await call("scene_edit", { sceneId: stagedId, code: 'bpy.data.objects["RedCube"].data.vertices[0].co.x += 1' });
+  assert.match((await poll(stagedId,"failed")).error,/frozen geometry/);
   await call("scene_edit", { sceneId: stagedId, code: `
+bpy.data.materials["Red"].node_tree.nodes.get("Principled BSDF").inputs["Roughness"].default_value = 0.7
 key = bpy.data.objects["Key"].data
 for frame, energy in ((1, 1400), (8, 5200), (24, 1400)):
     key.energy = energy
@@ -920,9 +919,12 @@ bpy.context.scene.render.resolution_y = 64
   const openWorldHolon = await testOpenWorldHolonPipeline(call, poll, new BlenderClient("127.0.0.1", blenderPort), root, origin);
   const cameraZoneAlignment = await testCameraZoneHolonAndMaskBoxAlignment(call, poll, root);
   const referenceReconstructionV3 = await testReferenceReconstructionV3Pipeline(call, poll, new BlenderClient("127.0.0.1", blenderPort), root);
+  const topologyAssetRoutingV5 = await testTopologyAssetRoutingV5Pipeline(call, poll, new BlenderClient("127.0.0.1", blenderPort), root);
+  const localGlobalFidelityV6 = await testLocalGlobalFidelityV6Pipeline(call, poll, new BlenderClient("127.0.0.1", blenderPort), root);
+  const coupledAppearance = await testCoupledAppearancePipeline(call, poll, root);
   const report = {
     status: "passed", tools: tools.tools.length, sceneId: id, relationSceneId: relationId, spatialScorerId: sharedSpatial.id,
-    reviewPreviewVerified: true, boundedRevisionCases, guardPerformance, openWorldHolon, cameraZoneAlignment, referenceReconstructionV3, experienceLibrary,
+    reviewPreviewVerified: true, boundedRevisionCases, guardPerformance, openWorldHolon, cameraZoneAlignment, referenceReconstructionV3, topologyAssetRoutingV5, localGlobalFidelityV6, experienceLibrary, coupledAppearance,
     blenderVersion: rendered.summary.blenderVersion, renderBytes: referenceBytes.length, glbBytes: bytes.length,
     checks: ["HTTP MCP initialization/tools/resource", "bearer authorization", "create/plan/edit/render/review/export/view", "provider GLB provenance and import gate (local fixture, no paid API)", "geometry/material/lighting/approved-camera scope rollback", "stable Scene Graph GLB mapping", "five Blender composition views and explicit approval", "lightweight job polling", "named-object inspection", "stale review rejection", "artifact access boundary", "HTTPS single and multi-view host-file transfer", "all reference images in scene_get", "auxiliary asset chunks and access tokens", "five ordered references and paired cameras in one Blender scene", "continued scene reference input", "failed-edit checkpoint recovery"],
   };

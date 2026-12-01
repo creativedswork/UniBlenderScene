@@ -1,26 +1,38 @@
 ---
 name: blender-setup
-description: Set up the UniBlenderScene Blender bridge, MCP service, and host connection, or diagnose missing service prerequisites.
+description: Set up the UniBlenderScene bridge, MCP service and host connection. Use for installation or missing service prerequisites; use blender-scene for scene production.
 ---
 
 # Set up UniBlenderScene
 
-Read `docs/quick-start.md` for first-time setup and `docs/operations.md` for
-commands and client-specific installation.
-Check Node.js 22 or later and a dedicated Blender 4.5 or later installation.
+Resolve the installed plugin root and active host before selecting commands.
+Check Node.js 22 or later and a dedicated Blender 4.5 or later installation;
+do not attach to the user's working scene. Preserve existing `RUNS_ROOT` and
+scene IDs during setup and recovery.
 
-On desktop Codex, install the release ZIP as a local marketplace source and
-start a local chat. The stdio entry starts or reuses the dedicated Blender
-bridge and service. It looks for Node on the desktop process's PATH and in
-`/opt/homebrew/bin` and `/usr/local/bin`. If Node is installed only through an
-interactive shell, make Node.js 22+ available to the desktop process.
-Preserve an existing `RUNS_ROOT` by setting it in
-`~/.canova/.env` before reconnecting. Follow the migration instructions in
-`docs/operations.md` if a manually started service owns the port.
+## Load the selected setup path
+
+| Need | Read |
+| --- | --- |
+| First-time installation and prerequisites | [Quick start](../../docs/quick-start.md) |
+| Codex registration | [Codex](references/codex.md) |
+| Claude Code registration | [Claude Code](references/claude-code.md) |
+| Cursor registration | [Cursor](references/cursor.md) |
+| TRAE registration or refresh | [TRAE](references/trae.md) |
+| ChatGPT web or remote HTTP deployment | [Remote HTTP](references/remote-http.md) |
+| Service configuration, port ownership, migration or launcher diagnostics | [Operations](../../docs/operations.md), only the relevant section |
+
+Load only the active host's reference, and only when registration or refresh is
+needed; routine service diagnostics do not require every host's instructions.
 
 For a source checkout, run `npm ci` and `npm run build` from the plugin root.
-For a manual HTTP deployment, use the launcher below. Verify `/health` for
-HTTP availability and a completed `scene_create` job for Blender connectivity.
+Use the local launcher for a managed local service. Verify `/health` for HTTP
+availability and the host's callable tool catalog. A completed authorized
+`scene_create` job verifies Blender connectivity; health alone does not.
+When resuming an existing scene, use the launcher's `SCENE_ID` check and
+`scene_get` before creating another test scene.
+
+## Start or recover the connection
 
 For local startup after installation and build, run
 `node --import tsx scripts/start-local.ts` from the plugin root. It starts or
@@ -29,27 +41,7 @@ array schema compatibility and agreement with the checkout version, and keeps
 logs/PIDs in `RUNS_ROOT/.service/`. When resuming, preserve the existing
 `RUNS_ROOT`; set `SCENE_ID` to verify that scene is readable. The launcher uses a
 loopback-only unauthenticated service and does not submit scene edit jobs. Read
-`docs/operations.md` for configuration and process ownership behavior.
-
-For Codex, use the `.agents/plugins/marketplace.json` source and portable root
-manifests. For Claude Code scene production, start in a scene project outside the
-plugin checkout and its subdirectories. Load the plugin with
-`claude --plugin-dir /absolute/path/to/UniBlenderScene` or install it from
-`.claude-plugin/marketplace.json`. Check `/mcp` for the connection and available
-scene tools before scene work. For Cursor Desktop, run `npm run install:cursor`
-from the extracted release ZIP or built checkout and reload Cursor. That copies
-the plugin into `~/.cursor/plugins/local/uni-blender-scene` (loading shared
-`skills/`, rules, and subagents) and registers `uni-blender-scene` in global
-`~/.cursor/mcp.json` (required by Cursor Desktop for MCP Apps inline 3D views in
-Chat, while omitting `mcpServers` from the local copy to prevent duplicate
-servers). For Cursor CLI (`agent`), pass
-`--plugin-dir /absolute/path/to/UniBlenderScene` directly. Both share the same
-managed local service and `skills/` as Codex and Claude Code. The Claude
-HTTP connection is in `harnesses/claude-code/mcp.json`. Read `docs/operations.md`
-for commands. For ChatGPT web, the service needs a reachable HTTPS endpoint and
-a host-supported authentication flow. Set `PUBLIC_BASE_URL` to the deployed
-origin and run `npm run configure -- https://YOUR_SERVICE_ORIGIN` to update all
-packaged MCP configurations.
+[operations](../../docs/operations.md) for configuration and process ownership.
 
 For missing tools, first use the host's tool discovery when available. For a
 Codex-managed service, check the logs in `RUNS_ROOT/.service/` and reconnect
@@ -68,3 +60,7 @@ the user requests that work.
 Do not place credentials in manifests or Git. Ask the operator to supply secrets
 through their connection settings. Stop if the host cannot reach Blender or
 cannot display image evidence; report the missing prerequisite.
+After recovery, verify the host exposes the required tools and resume the
+original scene through [blender-scene](../blender-scene/SKILL.md). Report
+installation, service availability, tool discovery and Blender execution as
+separate verified states.

@@ -143,6 +143,47 @@ not loaded into the scene project. Note that Enterprise Cursor teams may need
 `Allow Local Plugin Imports` enabled in Dashboard settings, and hosted Cloud
 Agents do not read `~/.cursor/plugins/local/`.
 
+### TRAE
+
+The native manifest [`.trae-plugin/plugin.json`](../.trae-plugin/plugin.json)
+declares the shared `skills/` directory and
+[`harnesses/trae/mcp.json`](../harnesses/trae/mcp.json) through TRAE's `skills`
+and `mcp` fields. It also declares the same MCP file as `mcpServers`, the field
+read by the inspected local scanner. The local MCP command uses a relative executable, matching
+the installed TRAE plugin format. Its launcher resolves the plugin directory
+from its own location, then uses the existing managed service and dedicated
+Blender bridge. It needs Node.js 22+ and Blender 4.5+ on macOS or Linux.
+
+From the extracted release ZIP or built checkout, install globally:
+
+```bash
+npm run install:trae
+```
+
+The installer copies the plugin and runtime dependencies into
+`~/.trae-cn/plugins/trae-user-local/uni-blender-scene/<version>` and enables
+`trae-user-local:uni-blender-scene` in `~/.trae-cn/plugin-config.json`. This
+registry/name/version layout is recognized by TRAE's native scanner. A flat
+copy in a scene workspace's `.trae/plugins/` was not recognized during local
+verification. The installer preserves other plugin settings and, when
+reinstalling the same version, the installed MCP environment settings.
+It excludes repository runtime data and secrets. Set `TRAE_HOME` to use a
+different TRAE data directory.
+
+Reload TRAE, open a separate scene workspace, and start a new chat. Select
+`uni-blender-scene`,
+then check that `blender-scene`, `scene_get`, and `scene_view` are available.
+Use `scene_view` to check whether the client displays the interactive preview;
+MCP tool discovery alone does not verify the preview UI.
+
+The native installation index recognized version 0.9.2 in TRAE CN 3.4.20.
+The installed launcher completed MCP initialization and exposed all 27 scene
+tools. Automated checks also cover installation, relocation of the launcher,
+and shared service ownership. Selection in the TRAE UI and its interactive
+preview were not verified. Marketplace publication is separate from local
+installation; see the
+[TRAE plugin guide](https://docs.trae.cn/ide_marketplace).
+
 ## Validate Claude Code
 
 From the repository root, validate both native manifests:
@@ -279,8 +320,17 @@ ThreeRT when its client is available; structural review uses Three.js. A manual
 backend choice is retained during scene updates. See the
 [ThreeRT setup and limits](#threert-setup-and-limits).
 For geometry and composition, call `scene_preview` with its `sceneId` and poll
-`scene_get` with `images: "none"` until the job finishes. For materials,
-lighting and final review, use the appearance render. When
+`scene_get` with `images: "none"` until the job finishes. New appearance plans
+use `materials_base` → `lighting_base` → `appearance` → final after composition
+approval. Base materials establish semantic regions; base lighting and refinement
+allow material/light feedback while geometry and placement remain protected.
+Inspect `images: "material_diagnostic"` under neutral white illumination and
+`images: "render"` under scene lighting before every appearance review.
+`expectedCriterionIds` includes global checks throughout base lighting and
+refinement; a newly failed global check prevents checkpoint promotion.
+Saved legacy `materials`/`lighting` plans remain supported. See the
+[appearance workflow](../skills/blender-scene/references/appearance-workflow.md).
+When
 `workflowState.pendingDecision` is present, report the review differences and
 the named next phase. The host records the user's choice to continue the phase
 or accept the differences and advance. Call `scene_export` when
@@ -450,7 +500,8 @@ npm run configure -- https://YOUR_SERVICE_ORIGIN
 ```
 
 This switches root `mcp.json` to the remote HTTP transport and updates
-`harnesses/claude-code/mcp.json` and `harnesses/cursor/mcp.json` to the same
+`harnesses/claude-code/mcp.json`, `harnesses/cursor/mcp.json`, and
+`harnesses/trae/mcp.json` to the same
 endpoint.
 Keep the key in connection settings, outside manifests. The service supports
 fixed bearer-key authentication for private connections. It does not implement

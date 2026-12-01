@@ -89,6 +89,12 @@ mkdir -p ../UniBlenderScenes
   directory. For Cursor CLI, run
   `agent --plugin-dir /absolute/path/to/UniBlenderScene`. See
   [Cursor setup](operations.md#cursor).
+- **TRAE:** from the extracted release ZIP or built checkout, run
+  `npm run install:trae` to install and enable the global plugin. Reload TRAE,
+  open the separate scene directory, start a new chat,
+  and select `uni-blender-scene`. Verify the `blender-scene` Skill and the
+  `scene_get` / `scene_view` MCP tools. See [TRAE setup](operations.md#trae)
+  for the native manifest, global installation, and verification limits.
 - **Other hosts or remote services:** follow
   [service setup and deployment](operations.md) for the host's connection and
   authentication requirements.

@@ -21,6 +21,9 @@ export type ReferenceCapture = {
   iou?: number;
   actualPixels?: number;
   targetPixels?: number;
+  terrainOcclusion?: number;
+  lowerTerrainOcclusion?: number;
+  overheadView?: boolean;
   objectNames?: string[];
   reason?: string;
 };
@@ -33,6 +36,8 @@ export type ReferenceMeasurement = CheckTarget & {
   targetPolygon?: ImagePoint[];
   actualBox?: ImageBox;
   iou?: number;
+  terrainOcclusion?: number;
+  lowerTerrainOcclusion?: number;
   objectName?: string;
   objectNames?: string[];
   status: "passed" | "failed" | "unmeasurable";
@@ -97,7 +102,7 @@ export function freezeReferenceChecks(
     checks.set(check.id, check);
   }
   const checksToValidate = [...checks.values()];
-  if (checksToValidate.length > 48) throw new Error("Use at most 48 reference checks.");
+  if (checksToValidate.length > 128) throw new Error("Use at most 128 reference checks.");
   const nodeIds = new Set(graph.map(node => node.id));
   for (const check of checksToValidate) {
     if (!check.id.trim() || !references.includes(check.reference) || !nodeIds.has(check.nodeId) ||
@@ -173,12 +178,20 @@ export function measureReferenceChecks(checks: ReferenceCheck[], captures: Refer
       }
       const iou = Math.max(0, Math.min(1, capture.iou));
       const maxError = Number((1 - iou).toFixed(6));
+      const terrainOcc = typeof capture.terrainOcclusion === "number" && Number.isFinite(capture.terrainOcclusion)
+        ? capture.terrainOcclusion
+        : undefined;
+      const occludedByTerrain = !capture.overheadView && terrainOcc !== undefined && terrainOcc > 0.22;
       return {
         ...common,
         ...(isValidBox(capture.actualBox) ? { actualBox: capture.actualBox } : {}),
+        ...(terrainOcc !== undefined ? { terrainOcclusion: terrainOcc } : {}),
         iou,
-        status: maxError <= check.tolerance + 1e-9 ? "passed" : "failed",
+        status: !occludedByTerrain && maxError <= check.tolerance + 1e-9 ? "passed" : "failed",
         maxError,
+        ...(occludedByTerrain ? {
+          reason: `Terrain occlusion violation: ${(terrainOcc * 100).toFixed(1)}% of target silhouette is buried/occluded behind terrain geometry (max 22%). Lower the blocking ridge or elevate the subject foundation.`,
+        } : {}),
       };
     }
     if (check.kind === "box") {
@@ -209,11 +222,29 @@ export function measureReferenceChecks(checks: ReferenceCheck[], captures: Refer
         Math.abs(actualBox[2] - check.targetBox[2]),
         Math.abs(actualBox[3] - check.targetBox[3]),
       );
+      const terrainOcc = typeof capture.terrainOcclusion === "number" && Number.isFinite(capture.terrainOcclusion)
+        ? capture.terrainOcclusion
+        : undefined;
+      const lowerOcc = typeof capture.lowerTerrainOcclusion === "number" && Number.isFinite(capture.lowerTerrainOcclusion)
+        ? capture.lowerTerrainOcclusion
+        : undefined;
+      const targetArea = Math.max(1e-6, (check.targetBox[2] - check.targetBox[0]) * (check.targetBox[3] - check.targetBox[1]));
+      const actualArea = Math.max(0, actualBox[2] - actualBox[0]) * Math.max(0, actualBox[3] - actualBox[1]);
+      const bottomClip = check.targetBox[3] - actualBox[3];
+      const occludedByTerrain = !capture.overheadView && (
+        (bottomClip > 0.05 && lowerOcc !== undefined && lowerOcc > 0.45) ||
+        (terrainOcc !== undefined && terrainOcc > 0.35 && (bottomClip > 0.04 || actualArea / targetArea < 0.35))
+      );
       return {
         ...common,
         actualBox,
-        status: maxError <= check.tolerance ? "passed" : "failed",
+        ...(terrainOcc !== undefined ? { terrainOcclusion: terrainOcc } : {}),
+        ...(lowerOcc !== undefined ? { lowerTerrainOcclusion: lowerOcc } : {}),
+        status: !occludedByTerrain && maxError <= check.tolerance ? "passed" : "failed",
         maxError,
+        ...(occludedByTerrain ? {
+          reason: `Terrain occlusion violation: lower ${(Math.max(0, bottomClip) * 100).toFixed(1)}% of target box is buried behind terrain (${(((lowerOcc ?? terrainOcc ?? 0)) * 100).toFixed(1)}% terrain pixels in occluded zone). Carve/flatten the foreground hill or raise the subject.`,
+        } : {}),
       };
     }
     const target = points(check);
@@ -319,4 +350,168 @@ export function referenceOverlay(bytes: Buffer, measurements: ReferenceMeasureme
     draw(measurement.samples.map(sample => sample?.point ?? null), [255, 176, 41, 255]);
   }
   return PNG.sync.write(image);
+}
+
+export type LocalCropItem = {
+  nodeId: string;
+  label: string;
+  targetBox: ImageBox;
+  actualBox?: ImageBox;
+  status?: "passed" | "failed" | "unmeasurable";
+};
+
+export type LocalCropRowMeta = {
+  rowIndex: number;
+  nodeId: string;
+  label: string;
+  cropBox: ImageBox;
+  targetBox: ImageBox;
+  actualBox?: ImageBox;
+  status: "passed" | "failed" | "unmeasurable";
+};
+
+export function buildLocalCropsPanel(
+  referenceBytes: Buffer | undefined,
+  renderBytes: Buffer,
+  items: LocalCropItem[],
+): { png: Buffer; rows: LocalCropRowMeta[] } {
+  const renderImg = PNG.sync.read(renderBytes);
+  let refImg: PNG | undefined;
+  if (referenceBytes) {
+    try {
+      refImg = PNG.sync.read(referenceBytes);
+    } catch {
+      refImg = undefined;
+    }
+  }
+  const selected = items.filter((item) => isValidBox(item.targetBox)).slice(0, 8);
+  const effectiveItems: LocalCropItem[] = selected.length > 0
+    ? selected
+    : [{ nodeId: "scene_full", label: "Scene Overview", targetBox: [0.05, 0.05, 0.95, 0.95], status: "passed" }];
+
+  const TILE = 160;
+  const GAP = 8;
+  const panelWidth = TILE * 3 + GAP * 2;
+  const panelHeight = effectiveItems.length * TILE + Math.max(0, effectiveItems.length - 1) * GAP;
+  const out = new PNG({ width: panelWidth, height: panelHeight });
+  for (let i = 0; i < panelWidth * panelHeight; i++) {
+    out.data[i * 4] = 24;
+    out.data[i * 4 + 1] = 26;
+    out.data[i * 4 + 2] = 30;
+    out.data[i * 4 + 3] = 255;
+  }
+
+  const sampleRgb = (src: PNG, nx: number, ny: number): [number, number, number] => {
+    const cx = Math.max(0, Math.min(src.width - 1, Math.round(nx * (src.width - 1))));
+    const cy = Math.max(0, Math.min(src.height - 1, Math.round(ny * (src.height - 1))));
+    const idx = (cy * src.width + cx) * 4;
+    return [src.data[idx]!, src.data[idx + 1]!, src.data[idx + 2]!];
+  };
+
+  const setOutPixel = (px: number, py: number, rgb: [number, number, number]) => {
+    if (px < 0 || px >= panelWidth || py < 0 || py >= panelHeight) return;
+    const idx = (py * panelWidth + px) * 4;
+    out.data[idx] = rgb[0];
+    out.data[idx + 1] = rgb[1];
+    out.data[idx + 2] = rgb[2];
+    out.data[idx + 3] = 255;
+  };
+
+  const drawTileBox = (tileX: number, tileY: number, cropBox: ImageBox, box: ImageBox, color: [number, number, number], thickness = 1) => {
+    const cw = Math.max(1e-6, cropBox[2] - cropBox[0]);
+    const ch = Math.max(1e-6, cropBox[3] - cropBox[1]);
+    const x0 = Math.max(0, Math.min(TILE - 1, Math.round(((box[0] - cropBox[0]) / cw) * (TILE - 1))));
+    const y0 = Math.max(0, Math.min(TILE - 1, Math.round(((box[1] - cropBox[1]) / ch) * (TILE - 1))));
+    const x1 = Math.max(0, Math.min(TILE - 1, Math.round(((box[2] - cropBox[0]) / cw) * (TILE - 1))));
+    const y1 = Math.max(0, Math.min(TILE - 1, Math.round(((box[3] - cropBox[1]) / ch) * (TILE - 1))));
+    for (let t = 0; t < thickness; t++) {
+      for (let x = x0; x <= x1; x++) {
+        setOutPixel(tileX + x, tileY + Math.min(TILE - 1, y0 + t), color);
+        setOutPixel(tileX + x, tileY + Math.max(0, y1 - t), color);
+      }
+      for (let y = y0; y <= y1; y++) {
+        setOutPixel(tileX + Math.min(TILE - 1, x0 + t), tileY + y, color);
+        setOutPixel(tileX + Math.max(0, x1 - t), tileY + y, color);
+      }
+    }
+  };
+
+  const rows: LocalCropRowMeta[] = [];
+  for (const [idx, item] of effectiveItems.entries()) {
+    const tbox = item.targetBox;
+    const tw = tbox[2] - tbox[0];
+    const th = tbox[3] - tbox[1];
+    const padX = Math.max(0.03, tw * 0.12);
+    const padY = Math.max(0.03, th * 0.12);
+    let left = Math.max(0, tbox[0] - padX);
+    let top = Math.max(0, tbox[1] - padY);
+    let right = Math.min(1, tbox[2] + padX);
+    let bottom = Math.min(1, tbox[3] + padY);
+    if (item.actualBox && isValidBox(item.actualBox)) {
+      const maxSpanX = Math.min(1, tw * 1.8 + 0.08);
+      const maxSpanY = Math.min(1, th * 1.8 + 0.08);
+      const candLeft = Math.min(left, item.actualBox[0]);
+      const candRight = Math.max(right, item.actualBox[2]);
+      const candTop = Math.min(top, item.actualBox[1]);
+      const candBottom = Math.max(bottom, item.actualBox[3]);
+      if (candRight - candLeft <= maxSpanX) {
+        left = Math.max(0, candLeft - 0.01);
+        right = Math.min(1, candRight + 0.01);
+      }
+      if (candBottom - candTop <= maxSpanY) {
+        top = Math.max(0, candTop - 0.01);
+        bottom = Math.min(1, candBottom + 0.01);
+      }
+    }
+    const cropBox: ImageBox = [
+      Number(left.toFixed(4)),
+      Number(top.toFixed(4)),
+      Number(Math.max(left + 0.02, right).toFixed(4)),
+      Number(Math.max(top + 0.02, bottom).toFixed(4)),
+    ];
+    const status = item.status ?? "passed";
+    const rowY = idx * (TILE + GAP);
+    const col0X = 0;
+    const col1X = TILE + GAP;
+    const col2X = (TILE + GAP) * 2;
+
+    for (let ry = 0; ry < TILE; ry++) {
+      const ny = cropBox[1] + (ry / (TILE - 1)) * (cropBox[3] - cropBox[1]);
+      for (let rx = 0; rx < TILE; rx++) {
+        const nx = cropBox[0] + (rx / (TILE - 1)) * (cropBox[2] - cropBox[0]);
+        const renderRgb = sampleRgb(renderImg, nx, ny);
+        const refRgb = refImg ? sampleRgb(refImg, nx, ny) : renderRgb;
+        const blendRgb: [number, number, number] = [
+          Math.round(0.45 * refRgb[0] + 0.55 * renderRgb[0]),
+          Math.round(0.45 * refRgb[1] + 0.55 * renderRgb[1]),
+          Math.round(0.45 * refRgb[2] + 0.55 * renderRgb[2]),
+        ];
+        setOutPixel(col0X + rx, rowY + ry, refRgb);
+        setOutPixel(col1X + rx, rowY + ry, renderRgb);
+        setOutPixel(col2X + rx, rowY + ry, blendRgb);
+      }
+    }
+
+    drawTileBox(col0X, rowY, cropBox, tbox, [42, 225, 255], 1);
+    drawTileBox(col2X, rowY, cropBox, tbox, [42, 225, 255], 1);
+    const statusColor: [number, number, number] = status === "passed" ? [255, 176, 41] : [255, 68, 68];
+    if (item.actualBox && isValidBox(item.actualBox)) {
+      drawTileBox(col1X, rowY, cropBox, item.actualBox, statusColor, 1);
+      drawTileBox(col2X, rowY, cropBox, item.actualBox, statusColor, 2);
+    } else {
+      drawTileBox(col2X, rowY, cropBox, cropBox, statusColor, 2);
+    }
+
+    rows.push({
+      rowIndex: idx + 1,
+      nodeId: item.nodeId,
+      label: item.label,
+      cropBox,
+      targetBox: tbox,
+      ...(item.actualBox ? { actualBox: item.actualBox } : {}),
+      status,
+    });
+  }
+
+  return { png: PNG.sync.write(out), rows };
 }

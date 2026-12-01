@@ -1,5 +1,6 @@
 import { connect } from "node:net";
 import type { HolonSpec } from "./workflow-guards.js";
+import { isAppearanceStage } from "./appearance-workflow.js";
 
 export interface SceneSummaryOptions {
   scopeNodeId?: string;
@@ -382,17 +383,34 @@ export interface RevisionScope {
   graphObjects: { nodeId: string; names: string[] }[];
 }
 
-export function factorGuardCode(stage?: string, approved = false, revisionScope?: RevisionScope): [string, string] {
+export function factorGuardCode(
+  stage?: string,
+  approved = false,
+  revisionScope?: RevisionScope,
+  mutableCompositionNodeIds?: string[],
+): [string, string] {
   const frozen = revisionScope ? (stage === "composition" ? ["geometry"] : []) :
     stage === "composition" ? ["geometry", "materials", "lighting"] :
-    stage === "materials" ? ["geometry", "placement", "lighting"] :
-    stage === "lighting" ? ["geometry", "placement", "materials"] :
+    stage === "materials_base" ? ["geometry", "placement", "lighting"] :
+    isAppearanceStage(stage) ? ["geometry", "placement"] :
     stage === "final" && approved ? ["geometry", "placement"] : [];
   if (!frozen.length && !revisionScope) return ["", ""];
   const [revisionBefore, revisionAfter] = revisionScope ? boundedRevisionGuardCode(revisionScope) : ["", ""];
+  const mutableCompNodes = stage === "composition" && !revisionScope ? (mutableCompositionNodeIds ?? []) : [];
   return [`
 import hashlib as _scene_hashlib, json as _scene_json
 from array import array as _scene_array
+_scene_mutable_comp_nodes = set(${JSON.stringify(mutableCompNodes)})
+def _scene_obj_nid(obj):
+    cur = obj
+    seen = set()
+    while cur is not None and cur.as_pointer() not in seen:
+        seen.add(cur.as_pointer())
+        nid = cur.get('scene_node_id')
+        if isinstance(nid, str) and nid:
+            return nid
+        cur = cur.parent
+    return None
 def _scene_digest(value):
     return _scene_hashlib.sha256(_scene_json.dumps(value,sort_keys=True,default=str).encode()).hexdigest()
 def _scene_buffer(items, name, kind, width=1):
@@ -422,9 +440,11 @@ def _scene_factors(requested):
     obs = sorted(bpy.context.scene.objects, key=lambda o:o.name)
     factors = {name:[] for name in requested}
     meshes = {}
+    mutable_node_mats = {}
     for o in obs:
         if o.type not in {'LIGHT','CAMERA'}:
-            if 'geometry' in factors:
+            is_mutable_comp = bool(_scene_mutable_comp_nodes and _scene_obj_nid(o) in _scene_mutable_comp_nodes)
+            if 'geometry' in factors and not is_mutable_comp:
                 data = o.data
                 if o.type=='MESH':
                     key=data.as_pointer()
@@ -432,10 +452,21 @@ def _scene_factors(requested):
                     shape=meshes[key]
                 else: shape=str(getattr(data,'name',None))
                 factors['geometry'].append((o.name,o.type,shape,[(m.name,m.type,values(m)) for m in o.modifiers]))
-            if 'materials' in factors: factors['materials'].append((o.name,[s.material.name if s.material else None for s in o.material_slots]))
+            if 'materials' in factors:
+                if is_mutable_comp:
+                    if o.type != 'EMPTY':
+                        nid = _scene_obj_nid(o)
+                        s_names = mutable_node_mats.setdefault(nid, set())
+                        for s in o.material_slots:
+                            s_names.add(s.material.name if s.material else '')
+                else:
+                    factors['materials'].append((o.name,[s.material.name if s.material else None for s in o.material_slots]))
         if 'placement' in factors and o.type != 'LIGHT': factors['placement'].append((o.name,[list(r) for r in o.matrix_world],o.hide_render,values(o.data) if o.type=='CAMERA' else None))
         if 'lighting' in factors and o.type=='LIGHT': factors['lighting'].append((o.name,[list(r) for r in o.matrix_world],values(o.data),tree(o.data.node_tree)))
-    if 'materials' in factors: factors['materials'].extend((m.name,values(m),tree(m.node_tree)) for m in sorted(bpy.data.materials,key=lambda m:m.name) if m.users)
+    if 'materials' in factors:
+        for nid in sorted(mutable_node_mats):
+            factors['materials'].append(('__mutable_node__', nid, sorted(mutable_node_mats[nid])))
+        factors['materials'].extend((m.name,values(m),tree(m.node_tree)) for m in sorted(bpy.data.materials,key=lambda m:m.name) if m.users)
     if 'lighting' in factors:
         w=bpy.context.scene.world
         factors['lighting'].append((values(w),tree(w.node_tree)) if w else None)
@@ -772,6 +803,58 @@ bpy.ops.render.render(write_still=True)
 `;
 }
 
+// Render material response under neutral illumination without saving or changing
+// semantic material slots. The scene-light render remains the appearance target.
+export function materialDiagnosticCode(path: string): string {
+  return `
+from mathutils import Vector as _DiagVector
+_diag_scene = bpy.context.scene
+_diag_world = _diag_scene.world
+_diag_lights = [(o, o.hide_render) for o in _diag_scene.objects if o.type == 'LIGHT']
+_diag_settings = (_diag_scene.view_settings.exposure, _diag_scene.render.filepath, _diag_scene.use_nodes)
+_diag_created = []
+_diag_neutral = bpy.data.worlds.new("Material diagnostic world")
+try:
+    for _obj, _hidden in _diag_lights:
+        _obj.hide_render = True
+    _diag_neutral.use_nodes = True
+    _diag_bg = _diag_neutral.node_tree.nodes.get('Background')
+    _diag_bg.inputs['Color'].default_value = (1, 1, 1, 1)
+    _diag_bg.inputs['Strength'].default_value = 0.8
+    _diag_scene.world = _diag_neutral
+    _diag_scene.view_settings.exposure = 0
+    _diag_scene.use_nodes = False
+    _diag_points = [o.matrix_world @ _DiagVector(c) for o in _diag_scene.objects
+                    if o.type == 'MESH' and not o.hide_render for c in o.bound_box]
+    if _diag_points:
+        _diag_lo = _DiagVector(tuple(min(p[i] for p in _diag_points) for i in range(3)))
+        _diag_hi = _DiagVector(tuple(max(p[i] for p in _diag_points) for i in range(3)))
+        _diag_center = (_diag_lo + _diag_hi) * 0.5
+        _diag_size = max(1.0, (_diag_hi - _diag_lo).length)
+    else:
+        _diag_center, _diag_size = _DiagVector((0, 0, 0)), 10.0
+    for _diag_offset in [(1, -1, 1.5), (-1, -0.5, 1), (0, 1, 1.5)]:
+        _diag_data = bpy.data.lights.new("Material diagnostic light", 'AREA')
+        _diag_obj = bpy.data.objects.new("Material diagnostic light", _diag_data)
+        _diag_created.append((_diag_obj, _diag_data))
+        _diag_scene.collection.objects.link(_diag_obj)
+        _diag_obj.location = _diag_center + _DiagVector(_diag_offset) * _diag_size
+        _diag_obj.rotation_euler = (_diag_center - _diag_obj.location).to_track_quat('-Z', 'Y').to_euler()
+        _diag_data.energy = 100 * _diag_size * _diag_size
+        _diag_data.size = _diag_size
+    ${renderCode(path).trim().split("\n").join("\n    ")}
+finally:
+    _diag_scene.world = _diag_world
+    for _obj, _hidden in _diag_lights:
+        _obj.hide_render = _hidden
+    for _obj, _data in _diag_created:
+        bpy.data.objects.remove(_obj, do_unlink=True)
+        bpy.data.lights.remove(_data)
+    bpy.data.worlds.remove(_diag_neutral)
+    (_diag_scene.view_settings.exposure, _diag_scene.render.filepath, _diag_scene.use_nodes) = _diag_settings
+`;
+}
+
 export function referenceCamerasCode(names: string[]): string {
   if (!names.length) return "";
   return `
@@ -781,6 +864,16 @@ _missing_cameras = [name for name, camera in zip(${JSON.stringify(names)}, _refe
                     if camera is None or camera.type != "CAMERA"]
 if _missing_cameras:
     raise RuntimeError("Create a camera for each reference: " + ", ".join(_missing_cameras))
+for _cam_name, _cam_obj in zip(${JSON.stringify(names)}, _reference_cameras):
+    _cd = _cam_obj.data
+    _sx = float(getattr(_cd, "shift_x", 0.0))
+    _sy = float(getattr(_cd, "shift_y", 0.0))
+    if abs(_sx) > 0.08 or abs(_sy) > 0.08:
+        raise RuntimeError(f"Camera intrinsics violation on {_cam_name}: abs(shift_x) and abs(shift_y) must be <= 0.08 (got shift_x={_sx:.3f}, shift_y={_sy:.3f}); solve 3D camera pose instead of shifting the projection plane.")
+    if getattr(_cd, "type", "PERSP") == "PERSP":
+        _lens = float(getattr(_cd, "lens", 50.0))
+        if not (14.0 <= _lens <= 120.0):
+            raise RuntimeError(f"Camera intrinsics violation on {_cam_name}: perspective lens must stay within [14, 120] mm (got {_lens:.1f}mm).")
 _reference_scene.camera = _reference_cameras[0]
 `;
 }
@@ -837,14 +930,56 @@ _tex_orig_frame = (_tex_render.resolution_x, _tex_render.resolution_y,
                    _tex_render.resolution_percentage, _tex_render.pixel_aspect_x,
                    _tex_render.pixel_aspect_y, _tex_render.filepath)
 _tex_orig_diffuse = {}
+def _tex_resolve_rgba(sock, depth=0):
+    if sock is None or depth > 6:
+        return None
+    if not sock.is_linked:
+        dv = getattr(sock, "default_value", None)
+        if dv is not None and hasattr(dv, "__len__") and len(dv) >= 3:
+            return (float(dv[0]), float(dv[1]), float(dv[2]), 1.0)
+        return None
+    fn = sock.links[0].from_node
+    nt = fn.type
+    if nt == 'VALTORGB' and getattr(fn, "color_ramp", None):
+        elems = list(fn.color_ramp.elements)
+        if elems:
+            n = len(elems)
+            return (
+                sum(float(e.color[0]) for e in elems) / n,
+                sum(float(e.color[1]) for e in elems) / n,
+                sum(float(e.color[2]) for e in elems) / n,
+                1.0,
+            )
+    if nt == 'RGB' and fn.outputs:
+        dv = fn.outputs[0].default_value
+        return (float(dv[0]), float(dv[1]), float(dv[2]), 1.0)
+    if nt in {'MIX', 'MIX_RGB'}:
+        cols = []
+        for inp in fn.inputs:
+            if getattr(inp, "type", "") == 'RGBA':
+                c = _tex_resolve_rgba(inp, depth + 1)
+                if c is not None:
+                    cols.append(c)
+        if cols:
+            n = len(cols)
+            return (sum(c[0] for c in cols) / n, sum(c[1] for c in cols) / n, sum(c[2] for c in cols) / n, 1.0)
+    for inp in fn.inputs:
+        if getattr(inp, "type", "") == 'RGBA':
+            c = _tex_resolve_rgba(inp, depth + 1)
+            if c is not None:
+                return c
+    return None
 try:
     for _mat in bpy.data.materials:
         if _mat.use_nodes and _mat.node_tree:
+            _has_img_tex = any(n.type == 'TEX_IMAGE' and getattr(n, 'image', None) is not None for n in _mat.node_tree.nodes)
+            if _has_img_tex:
+                continue
             for _node in _mat.node_tree.nodes:
-                if _node.type == 'BSDF_PRINCIPLED' and 'Base Color' in _node.inputs and not _node.inputs['Base Color'].is_linked:
-                    _bc = tuple(_node.inputs['Base Color'].default_value)
+                if _node.type == 'BSDF_PRINCIPLED' and 'Base Color' in _node.inputs:
+                    _bc = _tex_resolve_rgba(_node.inputs['Base Color'])
                     _dc = tuple(_mat.diffuse_color)
-                    if abs(_dc[0] - 0.8) < 0.02 and abs(_dc[1] - 0.8) < 0.02 and abs(_dc[2] - 0.8) < 0.02:
+                    if _bc is not None and abs(_dc[0] - 0.8) < 0.02 and abs(_dc[1] - 0.8) < 0.02 and abs(_dc[2] - 0.8) < 0.02:
                         _tex_orig_diffuse[_mat.name] = _dc
                         _mat.diffuse_color = _bc
                     break

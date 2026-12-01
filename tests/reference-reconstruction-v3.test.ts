@@ -423,9 +423,9 @@ test("Task 3: geometry phase runs reference checks, prefers textured alignment p
       repairable: true,
       nextAction: "Tilt slope to match diagonal silhouette",
     });
-    assert.equal(scene.stage, "awaiting_review", "Coarse silhouette failure (IoU=0.25) must gate geometry exit!");
+    assert.equal(scene.stage, "edit", "Coarse silhouette failure (IoU=0.25) must block geometry exit and loop back to edit!");
+    assert.equal(scene.workflowIndex, 0, "Must remain in geometry stage");
     assert.deepEqual(scene.remainingGaps, ["reference_check:slope_sil"]);
-    store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: store.workflowState(scene).pendingDecision!.reviewId });
 
     // Iteration 2 in geometry: fix slope so IoU = 0.72 (maxError = 0.28 <= 0.45 coarse gate) -> advances to composition!
     currentIou = 0.72;

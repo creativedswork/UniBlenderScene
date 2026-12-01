@@ -43,7 +43,8 @@ export function writeGraphExport(directory: string, iteration: number, graph: Sc
   source: { blend: string; render: string; kind: string; purpose: string; phase: string | null;
     revisionId?: string; contentIteration?: number } = { blend: "best.blend", render: "best.png", kind: "best", purpose: "delivery", phase: null },
   sceneDirectory = resolve(directory, "../.."), relations: SceneRelation[] = [],
-  holons: { holonId: string; nodeId: string }[] = []) {
+  holons: { holonId: string; nodeId: string }[] = [],
+  requireCompleteGraph = false) {
   const glb = join(directory, "final.glb");
   const nodes = readGlbNodes(glb);
   const profilePath = join(directory, "render-profile.json");
@@ -98,6 +99,9 @@ export function writeGraphExport(directory: string, iteration: number, graph: Sc
       }
     }
     if (node.kind !== "group" && node.status === "built") throw new Error(`Built Scene Graph node has no GLB mesh: ${node.id}`);
+    if (requireCompleteGraph && node.kind !== "group" && node.status !== "hidden" && node.status !== "unsupported") {
+      throw new Error(`Unbuilt Scene Graph node has no GLB mesh: ${node.id}`);
+    }
     return { ...node, status: node.status ?? "planned", gltfNodeIndices: meshIndices };
   });
   const hasDescendantMesh = (id: string): boolean => output.some((node) =>

@@ -7,7 +7,30 @@ available. Use imports for other modules you need.
 - Use world coordinates in Blender's Z-up convention. The glTF exporter converts
   to Y-up for the viewer.
 - Set `bpy.context.scene.camera`. Aim the camera with
-  `(target - camera.location).to_track_quat('-Z', 'Y').to_euler()`.
+  `(target - camera.location).to_track_quat('-Z', 'Y').to_euler()`. Keep camera
+  perspective `lens` in `[14, 120] mm` and `abs(shift_x), abs(shift_y) <= 0.08`;
+  never abuse camera shift to drag 2D bounding boxes or raycast view-frame
+  samples will diverge.
+- For `procedural_architecture` nodes, construct multi-mesh assemblies with
+  real architectural articulation (curtain walls, staggered tower heights,
+  recessed arches, roof overhangs, spires) and Blender modifiers (`BEVEL`,
+  `ARRAY`, `SOLIDIFY`, `BOOLEAN`), ensuring `>= 120` evaluated polygons (`>= 64`
+  for `part` nodes). Beware that `bmesh.ops.create_grid(..., size=R)` creates
+  vertices spanning `[-R, +R]` (total width `2*R`, NOT `R`!): never create thin
+  courtyard slabs that overhang curtain walls (`> 1.30x` architectural footprint
+  triggers an immediate `Procedural architecture slab anomaly` rollback).
+- For large-scale `terrain` (`>= 80 m` span and `>= 4 m` relief), generate at
+  least `6400` vertices (`>= 80 × 80` grid), enable smooth shading
+  (`p.use_smooth = True` on `>= 80%` polygons—faceted flat-shaded terrain grids
+  trigger `Terrain shading violation`), and layer multi-frequency fractal noise,
+  ridged crests, and rocky outcrops (`>= 1.5%` crisp `>= 8°` edges) while
+  shaping continuous valley/hillside profiles that match the primary reference
+  horizon without burying hero structures.
+- For `procedural_scatter` ground-cover nodes (meadow grass, wildflowers, fallen
+  leaves), keep individual cluster/blade world height realistic (`0.12–0.55 m`,
+  strictly `<= 1.25 m`; giant spikes `> 1.25 m` trigger `Procedural scatter
+  scale violation`) and concentrate dense coverage in the near-camera frustum.
+- Keep imported 3D Provider GLBs uniformly scaled (`max/min world scale <= 1.35`).
 - Start with 512 × 512 pixels and 32 Cycles samples for feedback. Increase only
   when the task needs more detail. Node and Blender must share the same run path.
 - Prefer Principled BSDF materials with simple parameters or packed image

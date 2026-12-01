@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "uni-blender-scene",
-  "version": "0.7.0",
-  "description": "Blender scene creation and review for Codex, Claude Code, and other agent harnesses, powered by shared Skills and MCP.",
+  "version": "0.9.2",
+  "description": "Blender scene creation and review for Codex, Claude Code, Cursor, TRAE, and other agent harnesses, powered by shared Skills and MCP.",
   "repository": "https://github.com/creativedswork/UniBlenderScene",
   "extensions": {
     "com.openai": {
@@ -12,7 +12,7 @@
         "developerName": "CreativeDSWork",
         "category": "Productivity",
         "shortDescription": "Blender scenes across agent harnesses",
-        "longDescription": "Use shared Skills and one MCP service across Codex and Claude Code. Plan scenes from images or text, source objects from separately configured 3D API Providers, and confirm gray composition previews before materials and lighting. Deliver editable Blender scenes, renders and GLBs, with interactive previews in MCP Apps hosts.",
+        "longDescription": "Use shared Skills and one MCP service across Codex, Claude Code, Cursor, and TRAE. Plan scenes from images or text, source objects from separately configured 3D API Providers, and confirm gray composition previews before materials and lighting. Deliver editable Blender scenes, renders and GLBs, with interactive previews in MCP Apps hosts.",
         "capabilities": [
           "Read",
           "Write"

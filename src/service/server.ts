@@ -11,7 +11,8 @@ import { z } from "zod";
 import { REFERENCE_ASSETS, SceneStore, type ImageBox, type Scene } from "./store.js";
 import { proposalSchema, replaySchema, retrospectiveSchema } from "./experience.js";
 import { appearanceCandidateSchema, leapCodeSchema, tweakCode, tweaksSchema } from "./appearance.js";
-import { referenceOverlay, type ImagePoint } from "./reference-checks.js";
+import { buildLocalCropsPanel, referenceOverlay, type ImagePoint } from "./reference-checks.js";
+import { stageNames } from "./appearance-workflow.js";
 
 const referenceInstructions = "Before the first user-facing update, keep image 1 as the primary reference and default camera. " +
   "A request such as ‘俯瞰视角和第五张图一致’ only applies to Camera 5. Keep all attachments in their original order and keep Camera 1 as the default. " +
@@ -55,12 +56,13 @@ const idSchema = { sceneId: z.string().regex(/^scene_[a-f0-9-]+$/) };
 const criterion = z.object({
   id: z.string().min(1).max(80), description: z.string().min(1).max(2000),
   severity: z.enum(["blocker", "major", "minor"]),
+  scope: z.enum(["global", "local"]).optional().describe("Global appearance criteria remain active during base lighting, coupled refinement and final review. Split scene-wide visibility, contrast and light distribution into observable checks."),
 });
 const graphNode = z.object({
   id: z.string().min(1).max(100), label: z.string().min(1).max(200), kind: z.enum(["group", "object", "part"]),
   parentId: z.string().min(1).nullable(), blenderObjectNames: z.array(z.string().min(1).max(256)).max(100),
   description: z.string().max(2000), status: z.enum(["planned", "built", "hidden", "unsupported", "effect_only"]).optional(),
-  sceneRole: z.enum(["subject", "terrain", "background_envelope", "scatter_layer", "volume_effect"]).optional(),
+  sceneRole: z.enum(["subject", "architecture", "terrain", "background_envelope", "scatter_layer", "volume_effect"]).optional(),
   relations: z.array(z.object({ targetId: z.string().min(1), description: z.string().min(1).max(1000) })).optional(),
 });
 const relationNode = z.object({
@@ -87,6 +89,11 @@ const holonCroppedReferenceSchema = z.object({
   sourceReference: z.enum(REFERENCE_ASSETS),
   cropBox: imageBox,
   label: z.string().min(1).max(200),
+});
+const providerReferenceCropSchema = z.object({
+  sourceReference: z.enum(REFERENCE_ASSETS),
+  cropBox: imageBox,
+  cropPath: z.string().min(1).max(4000).describe("Local PNG/JPEG/WebP file path inside the task scene workspace cropped directly from sourceReference around this subject."),
 });
 const holonSpecSchema = z.object({
   holonId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
@@ -117,6 +124,25 @@ const referenceCheck = z.object({
   z.object({ kind: z.literal("box"), targetBox: imageBox, objectName: z.string().trim().min(1).max(256).optional() }),
   z.object({ kind: z.literal("silhouette"), targetPolygon: z.array(imagePoint).min(4).max(32), objectName: z.string().trim().min(1).max(256).optional() }),
 ]));
+const referenceInventoryElementSchema = z.object({
+  id: z.string().trim().min(1).max(100),
+  label: z.string().trim().min(1).max(200),
+  layer: z.enum(["foreground", "midground", "background"]),
+  targetBox: imageBox,
+  visualTraits: z.string().trim().min(1).max(1000),
+  nodeId: z.string().min(1).max(100),
+  distinctIdentity: z.boolean().optional().describe("Set true for named or visually unique characters, storefronts, signs, or landmarks that must never be cloned into a shared prototype node."),
+});
+const referenceInventoryViewSchema = z.object({
+  reference: z.enum(REFERENCE_ASSETS),
+  elements: z.array(referenceInventoryElementSchema).min(1).max(100),
+});
+const nodeChecklistItemSchema = z.object({
+  nodeId: z.string().min(1).max(100),
+  passed: z.boolean(),
+  evidence: z.string().trim().min(1).max(2000),
+  correction: z.string().trim().min(1).max(2000).optional(),
+});
 const referenceEvidence = z.array(z.object({ reference: z.enum(REFERENCE_ASSETS), observation: z.string().min(1).max(4000) })).max(6);
 const referenceFile = z.object({
   download_url: z.string().url().optional(), file_id: z.string().min(1).optional(),
@@ -197,16 +223,22 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       criteria: z.array(criterion).min(1).max(12),
       graph: jsonOr(z.array(graphNode).min(1).max(500)),
       relations: jsonOr(z.array(relationNode).max(500)).optional().describe("Independent relation nodes linking graph objects by explicit roles. Bind criterionIds to stages that must verify the relation. Numeric tolerances/spacing use Blender world units. Support requires subject/support roles and axis=z; alignment compares center coordinates; spacing compares sorted center gaps on axis. Semantic covers unsupported visual constraints. Skill relations require an active exact spatial_score id/hash, minScore and numeric parameters. Existing numeric types automatically pin active spatial-support/alignment/spacing rewards. Read blender-spatial for scoring and bounded search. Omit for legacy plans. Also accepts a JSON-encoded string."),
-      assets: z.array(z.object({ nodeId: z.string().min(1), kind: z.enum(["object", "prototype", "structure", "existing", "holon"]), reason: z.string().min(1).max(2000) })).max(500),
+      assets: z.array(z.object({
+        nodeId: z.string().min(1),
+        kind: z.enum(["object", "prototype", "procedural_architecture", "procedural_scatter", "structure", "existing", "holon"]),
+        reason: z.string().min(1).max(2000),
+      })).max(500).describe("Four-way topology asset routing: kind=object for standalone organic/curved hero items (characters, creatures, vehicles, bespoke hero props) via 3D Provider; kind=procedural_architecture for multi-part buildings, castles, bridges, walls, and storefronts built with multi-mesh/modifier Blender geometry (never stuff whole buildings into one Provider GLB); kind=prototype for midground distinct tree/boulder prototypes via 3D Provider + Collection Instances, or kind=procedural_scatter (with sceneRole=scatter_layer) for high-density grass/wildflower/pebble fields via Blender Geometry Nodes/Collection Instances; kind=structure for continuous terrain/envelopes/attached parts; kind=holon for delegated holon groups."),
       referenceConsistency: z.enum(["strict_euclidean", "primary_anchored"]).optional().describe("Required for multi-view reference reconstructions: strict_euclidean when all images are exact views of one rigid 3D space (CAD/multi-photo/game captures); primary_anchored when auxiliary AI concept/illustration views have perspective drift (primary view anchors 1:1 silhouette/box, auxiliary views scale tolerance by 1.5x or use pairedReference Camera-Zone Holons)."),
+      referenceInventory: jsonOr(z.array(referenceInventoryViewSchema).min(1).max(6)).optional().describe("Required for multi-subject reference reconstructions (>=5 non-group nodes): VLM visual element inventory per supplied reference view (foreground, midground, background) with normalized targetBox, visualTraits (blade count, text, outfit, roof asymmetry), distinctIdentity flag (blocks lumping unique characters/signs into one shared node), and exact Scene Graph nodeId mapping. Prominent foreground/midground elements (box area >= 2%) in paired views require box/silhouette referenceChecks. Also accepts a JSON-encoded string."),
       holons: jsonOr(z.array(holonSpecSchema).min(1).max(64)).optional().describe("Optional open-world Holon decomposition binding group graph nodes to bounded 3D sub-regions, spatial ports and cropped reference patches. Also accepts a JSON-encoded string."),
       workflow: jsonOr(z.object({
-        stages: z.array(z.object({ name: z.enum(["geometry", "composition", "materials", "lighting", "final"]),
-          criterionIds: z.array(z.string().min(1)).min(1), budget: z.number().int().min(1).max(8) })).min(1).max(5),
+        stages: z.array(z.object({ name: z.enum(stageNames),
+          criterionIds: z.array(z.string().min(1)).min(1), budget: z.number().int().min(1).max(8) })).min(1).max(6)
+          .describe("New appearance workflow: geometry, composition, materials_base, lighting_base, appearance, final. Base materials establish semantic regions; base lighting and appearance allow material/light feedback. Legacy materials/lighting plans remain supported; never mix the two sequences."),
         compositionApproval: z.boolean().optional(),
       })).optional(),
       referenceAnchors: jsonOr(z.array(z.object({ id: z.string().min(1).max(80), description: z.string().min(1).max(2000), targetBox: imageBox })).min(2).max(8)).optional().describe("Camera/composition boxes in the stored primary reference only, even when appearance criteria target an auxiliary image. Also accepts a JSON-encoded string."),
-      referenceChecks: jsonOr(z.array(referenceCheck).max(48)).optional().describe("Frozen silhouette polygon IoU, mask box, point, and visible edge checks per paired reference (reference through reference-6). Multi-subject reconstructions require at least one kind=silhouette or kind=box per paired view. kind=silhouette measures 1 - IoU against targetPolygon (4-32 normalized [x,y] points) to verify slopes, spires and contours right from geometry stage; kind=box measures [left, top, right, bottom]; points freeze parented Empty matrix_local after geometry. Also accepts a JSON-encoded string."),
+      referenceChecks: jsonOr(z.array(referenceCheck).max(128)).optional().describe("Frozen silhouette polygon IoU, mask box, point, and visible edge checks per paired reference (reference through reference-6). Multi-subject reconstructions require at least one kind=silhouette or kind=box per paired view, plus box/silhouette checks for every prominent foreground/midground referenceInventory node. kind=silhouette measures 1 - IoU against targetPolygon (4-32 normalized [x,y] points) to verify slopes, spires and contours right from geometry stage; kind=box measures [left, top, right, bottom]; points freeze parented Empty matrix_local after geometry. Also accepts a JSON-encoded string."),
       steps: z.array(z.string().min(1).max(3000)).min(1).max(8),
       visualThreshold: z.number().min(0).max(100).default(85),
     }, annotations: write,
@@ -217,14 +249,19 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
     inputSchema: { ...idSchema,
       checks: z.array(z.object({ id: z.enum(["coverage", "hierarchy", "spatial", "stage_checklists"]), passed: z.boolean(), evidence: z.string().min(1).max(4000) })).length(4),
       referenceEvidence,
+      unmappedVisualElements: jsonOr(z.array(z.object({
+        reference: z.enum(REFERENCE_ASSETS),
+        element: z.string().trim().min(1).max(500),
+      })).max(100)).optional().describe("Visible foreground/midground/background elements spotted in the reference images that were omitted from referenceInventory or lumped into a cloned node. Nonempty entries require checks[coverage].passed=false."),
     }, annotations: write,
   }, ({ sceneId, ...review }) => guarded(() => result(store.reviewGraph(sceneId, review))));
   server.registerTool("scene_asset_strategy", {
     title: "Record object or prototype provider result",
-    description: "Required before geometry mutation for every object or prototype asset. Discover applicable 3D generation capabilities in both connected tools and the host Skill catalog, including Skills that expose CLI APIs without MCP tools. Read candidate Skills for the single-object subtask. Record provider IDs (tool IDs or skill:<name>), task ID and downloaded local GLB. For kind=prototype, generate one clean discrete prototype GLB and instantiate it via Collection Instances without mixing procedural bmesh patches. Empty providers requires discovery.tools and discovery.skills evidence describing both inventories checked and their results; missing discovery, pending approval or provider failure does not permit Blender fallback. Provider selection and credentials stay with the host.",
+    description: "Required before geometry mutation ONLY for kind=object (standalone organic/hero props) or kind=prototype (discrete midground prototypes). procedural_architecture and procedural_scatter do not call scene_asset_strategy. When the scene has referenceInventory, image-to-3D Provider generation MUST supply referenceCrop {sourceReference, cropBox, cropPath} cropped directly from the supplied reference image (never substitute text-to-image renders). Record provider IDs (tool IDs or skill:<name>), task ID and downloaded local GLB.",
     inputSchema: { ...idSchema, nodeId: z.string().min(1), providers: z.array(z.string().min(1)).max(100), evidence: z.string().min(1).max(4000),
       discovery: z.object({ tools: z.string().trim().min(1).max(4000), skills: z.string().trim().min(1).max(4000) }).optional(),
-      provider: z.string().min(1).optional(), taskId: z.string().min(1).optional(), artifactPath: z.string().min(1).optional() }, annotations: write,
+      provider: z.string().min(1).optional(), taskId: z.string().min(1).optional(), artifactPath: z.string().min(1).optional(),
+      referenceCrop: jsonOr(providerReferenceCropSchema).optional().describe("Required when generating a Provider GLB for a referenceInventory-backed subject: normalized [left, top, right, bottom] cropBox in sourceReference and local cropPath inside the scene workspace.") }, annotations: write,
   }, ({ sceneId, ...strategy }) => guarded(() => result(store.recordAsset(sceneId, strategy))));
   server.registerTool("scene_graph", {
     title: "Update Scene Graph mappings",
@@ -271,7 +308,7 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   }, ({ parentSceneId, holonId }) => guarded(() => result(store.extractSubstrate(parentSceneId, holonId))));
   server.registerTool("scene_assemble", {
     title: "Assemble verified child holons into parent scene",
-    description: "Natively append completed child holon best.blend collections into the parent scene during geometry or composition edit. Excludes child cameras, sun lights, background envelopes and Substrate_Reference_Patch; prefixes child materials, node groups and meshes with <holonId>_ to preserve procedural Cycles shaders and modifiers without name collisions; places HolonRoot_<holonId> at localOrigin (+ optional transformOffset) and rewrites scene_node_id to <holonId>::<childNodeId>. Consumes one edit round, checkpoints, renders and requires scene_review.",
+    description: "Append child holon collections into the parent. Geometry may assemble idle structural drafts from current.blend without approving them; composition requires final-verified best.blend. Excludes child cameras, sun lights, background envelopes and Substrate_Reference_Patch; prefixes resources and node IDs, places at localOrigin plus optional transformOffset. Consumes one edit round, checkpoints, renders and requires scene_review.",
     inputSchema: {
       ...idSchema,
       items: jsonOr(z.array(assembleItemSchema).min(1).max(64)).describe("Distinct verified holons to assemble into this parent scene. Also accepts a JSON-encoded string."),
@@ -280,12 +317,13 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   }, ({ sceneId, items }) => guarded(() => result(store.assemble(sceneId, items))));
   server.registerTool("scene_get", {
     title: "Inspect scene and rendered evidence",
-    description: "Read authoritative workflowState, recentTrajectory and current inspection. Use images=render for the main render, references for inputs, review_views for the five gray structural views, appearance for active candidates, none for metadata, or all for render and references. Use images=camera with referenceName for a paired render or images=alignment for the reference-check overlay (primary by default). objectName inspects one Blender object alone or with images=none. scopeNodeId filters summary objects to one Scene Graph subtree and objectOffset paginates large scenes (300 objects per page). Poll with images=none during jobs.",
+    description: "Read authoritative workflowState, recentTrajectory and current inspection. Use images=render for the main render, references for inputs, local_crops for 1:1 local reference-vs-render asset crop comparison panels (required before accepting geometry on inventory-backed scenes), alignment for the reference-check overlay (primary by default; required before accepting composition/final on inventory-backed scenes), review_views for the five gray structural views, appearance for active candidates, none for metadata, or all for render and references. Use images=camera with referenceName for a paired render. objectName inspects one Blender object alone or with images=none. scopeNodeId filters summary objects to one Scene Graph subtree and objectOffset paginates large scenes (300 objects per page). Poll with images=none during jobs.",
     inputSchema: {
       ...idSchema, objectName: z.string().min(1).max(256).optional(), referenceName: z.enum(REFERENCE_ASSETS).optional(),
       scopeNodeId: z.string().min(1).max(100).optional(),
       objectOffset: z.number().int().min(0).max(100000).optional(),
-      images: z.enum(["none", "render", "references", "camera", "alignment", "appearance", "review_views", "all"]).optional(),
+      images: z.enum(["none", "render", "references", "camera", "alignment", "local_crops", "appearance", "material_diagnostic", "review_views", "all"]).optional()
+        .describe("For the coupled appearance workflow, inspect material_diagnostic under neutral lights as well as render under scene lights before each review."),
     }, annotations: read, _meta: { "openai/widgetAccessible": true },
   }, ({ sceneId, objectName, referenceName, scopeNodeId, objectOffset, images }) => guarded(async () => {
     if (objectName && (referenceName || scopeNodeId || objectOffset !== undefined || images && images !== "none")) {
@@ -294,8 +332,8 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
     if ((scopeNodeId || objectOffset !== undefined) && (referenceName || images && images !== "none")) {
       throw new Error("Use scopeNodeId or objectOffset with images=none.");
     }
-    if (referenceName && images && !["references", "camera", "alignment"].includes(images)) {
-      throw new Error("Select a reference with images=references, images=camera, or images=alignment.");
+    if (referenceName && images && !["references", "camera", "alignment", "local_crops"].includes(images)) {
+      throw new Error("Select a reference with images=references, images=camera, images=alignment, or images=local_crops.");
     }
     if (images === "camera" && !referenceName) throw new Error("Select referenceName for the matched camera render.");
     const scene = store.get(sceneId);
@@ -314,6 +352,17 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
     const references = store.referenceImages(scene);
     if (referenceName && !references.some((image) => image.assetName === referenceName)) throw new Error("Reference image is unavailable.");
     const selection = images ?? "all";
+    if (selection === "material_diagnostic") {
+      const file = store.materialDiagnosticFile(scene);
+      if (!file) throw new Error("Material diagnostic is unavailable for the selected checkpoint.");
+      const bytes = await readFile(store.path(scene, file));
+      store.recordAppearanceInspection(scene, "materialDiagnostic");
+      output.content.push(
+        { type: "text", text: "Material diagnostic under neutral white illumination · inspect semantic regions here, then compare material response in images=render under the intended scene lighting." },
+        { type: "image", mimeType: "image/png", data: bytes.toString("base64") },
+      );
+      return output;
+    }
     if (selection === "review_views") {
       const readyViews = (output.structuredContent?.reviewViews as string[] | undefined) ?? [];
       if (readyViews.length !== 5) throw new Error("Structural review views are not ready for the current checkpoint.");
@@ -332,9 +381,27 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       const refBytes = evidence.referenceFile ? await readFile(store.path(scene, evidence.referenceFile)).catch(() => undefined) : undefined;
       const renderSourceFile = evidence.texturedFile ?? evidence.file;
       const overlay = referenceOverlay(await readFile(store.path(scene, renderSourceFile)), evidence.measurements, refBytes);
+      store.recordEvidenceInspection(scene, "alignment", reference);
       output.content.push(
         { type: "text", text: `Alignment for ${reference} (45% reference blended under 55% ${evidence.texturedFile ? "textured " : ""}render). Cyan marks the frozen target; amber (passed) or red (failed) marks the Blender mask measurement.` },
         { type: "image", mimeType: "image/png", data: overlay.toString("base64") },
+      );
+      return output;
+    }
+    if (selection === "local_crops") {
+      const reference = referenceName ?? REFERENCE_ASSETS[0];
+      const evidence = store.localCropEvidence(scene, reference);
+      if (!evidence) throw new Error("Local crop evidence is unavailable for the selected checkpoint and view.");
+      const refBytes = evidence.referenceFile ? await readFile(store.path(scene, evidence.referenceFile)).catch(() => undefined) : undefined;
+      const renderBytes = await readFile(store.path(scene, evidence.renderSourceFile));
+      const panel = buildLocalCropsPanel(refBytes, renderBytes, evidence.items);
+      store.recordEvidenceInspection(scene, "localCrops", reference);
+      const rowLines = panel.rows.map(
+        (r) => `Row ${r.rowIndex}: ${r.nodeId} (${r.label}) · crop=[${r.cropBox.join(", ")}] · status=${r.status}`,
+      ).join("\n");
+      output.content.push(
+        { type: "text", text: `Local 1:1 asset crops for ${reference} (Left: reference crop with cyan targetBox | Center: current render crop | Right: 45%/55% local blend with amber=passed / red=failed border):\n${rowLines}` },
+        { type: "image", mimeType: "image/png", data: panel.png.toString("base64") },
       );
       return output;
     }
@@ -365,10 +432,14 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
     }
     const render = store.renderFile(scene);
     const state = store.workflowState(scene);
-    if (render && !referenceName && (selection === "all" || selection === "render")) output.content.push(
+    if (render && !referenceName && (selection === "all" || selection === "render")) {
+      const bytes = await readFile(store.path(scene, render));
+      store.recordAppearanceInspection(scene, "sceneRender");
+      output.content.push(
       { type: "text", text: `${state.phase ?? "planning"} / ${state.status}: ${state.presentation.mode} ${state.presentation.purpose}, ${state.presentation.source} iteration ${state.presentation.iteration}; composition approved=${state.compositionApproved}.` },
-      { type: "image", mimeType: "image/png", data: (await readFile(store.path(scene, render))).toString("base64") },
-    );
+      { type: "image", mimeType: "image/png", data: bytes.toString("base64") },
+      );
+    }
     return output;
   }));
   server.registerTool("scene_review", {
@@ -377,6 +448,8 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
     inputSchema: {
       ...idSchema, iteration: z.number().int().min(1),
       inspectionId: z.string().min(1),
+      nodeChecklist: jsonOr(z.array(nodeChecklistItemSchema).max(500)).optional()
+        .describe("Required when plan.referenceInventory is set: per-node visual and spatial alignment verdict for every active Scene Graph node listed in scene_get.expectedChecklistNodeIds. Nodes missing from inspection.summary.nodeBounds or failing referenceChecks cannot pass. Failed nodes require a concrete correction. Also accepts a JSON-encoded string."),
       relationReviews: z.array(z.object({ relationId: z.string().min(1), passed: z.boolean(), evidence: z.string().trim().min(1).max(4000),
         correction: z.string().trim().min(1).max(4000).optional() })).max(500).optional()
         .describe("Exactly one review per relation bound to a current-stage criterion; final reviews all relations. Read inspection.summary.relationChecks. Failed or unmeasurable numeric checks cannot pass. Numeric passes still need visual verification. Failures require a correction and failed linked criteria."),
@@ -393,22 +466,27 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
         referenceView: z.string().optional(), target: z.string().min(1), actual: z.string().min(1),
         evidence: z.string().min(1), sceneEvidence: z.string().min(1), reason: z.string().optional(), correction: z.string().optional(), acceptance: z.string().optional() })).optional(),
     }, annotations: write,
-  }, ({ sceneId, ...review }) => guarded(() => result(store.review(sceneId, review))));
+  }, ({ sceneId, ...review }) => guarded(() => {
+    store.verifyEvidenceInspectionBeforeReview(sceneId, review);
+    return result(store.review(sceneId, review));
+  }));
   server.registerTool("scene_revise", {
     title: "Authorize a finite scoped revision",
     description: "Reopen existing geometry/composition with an explicitly user-authorized additional 1-8 round grant and local node scope. Archives previous state/checkpoints, preserves original spend/history/frozen plan, clears stale inspections and never approves structure or authorizes paid asset tasks. Supply the exact state read from scene_get images=none and a unique requestId; retrying the same request cannot grant twice.",
     inputSchema: { ...idSchema, targetPhase: z.enum(["geometry", "composition"]), additionalBudget: z.number().int().min(1).max(8),
       feedback: z.string().min(1).max(4000), scopeNodeIds: z.array(z.string().min(1).max(100)).min(1).max(100),
-      expectedIteration: z.number().int().min(0), expectedPhase: z.enum(["geometry", "composition", "materials", "lighting", "final"]),
+      expectedIteration: z.number().int().min(0), expectedPhase: z.enum(stageNames),
       expectedStatus: z.enum(["edit", "awaiting_review"]), expectedUpdatedAt: z.string().datetime(), requestId: z.string().min(1).max(100) },
     annotations: write,
   }, ({ sceneId, ...request }) => guarded(() => result(store.revise(sceneId, request))));
   server.registerTool("scene_review_decision", {
     title: "Record the user's stage review decision",
-    description: "Use only after the user chooses. For pendingDecision, supply its reviewId. With approved=true and acceptGaps=true, carry the shown checkpoint and its listed gaps into the named next phase. In final, this authorizes best-effort delivery. With approved=false, continue the current phase. Supply additionalBudget when the user grants more rounds after exhaustion. For a scoped structural revision, use scene_revise. Passing composition still requires explicit approval.",
+    description: "Use only after the user chooses. For pendingDecision, supply its reviewId. With approved=true and acceptGaps=true, carry the shown checkpoint and its listed gaps into the named next phase. For a pending geometry revision, reviewedCheckpoint can explicitly select the latest inspected .blend archive inside the scene run directory, bound by SHA-256; the host must verify it is the file the user reviewed. This preserves failed verdicts and spends no edit rounds. In final, this authorizes best-effort delivery. With approved=false, continue the current phase. Supply additionalBudget when the user grants more rounds after exhaustion. For a scoped structural revision, use scene_revise. Passing composition still requires explicit approval.",
     inputSchema: { ...idSchema, approved: z.boolean(), feedback: z.string().max(4000).optional(),
       returnTo: z.enum(["geometry", "composition"]).optional(), reviewId: z.string().min(1).optional(),
       acceptGaps: z.boolean().optional(), additionalBudget: z.number().int().min(1).max(8).optional(),
+      reviewedCheckpoint: z.object({ localPath: z.string().min(1),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/) }).optional(),
     }, annotations: write, _meta: { "openai/widgetAccessible": true },
   }, ({ sceneId, approved, feedback, returnTo, ...options }) =>
     guarded(() => result(store.reviewDecision(sceneId, approved, feedback, returnTo, options))));
@@ -544,7 +622,7 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
 ${referenceInstructions}
 Read workflowState in every response: phase is the production stage, status is the operation state, and presentation fixes mode, purpose, source and iteration. Geometry/composition produce gray work images. Before these pass review, scene_preview can generate current-iteration five-view evidence and a gray GLB without changing state or approval; label it as a work draft, not confirmation or final delivery. Never substitute old views for a current revision.
 Use scene_create with every supplied image in references (up to 6). The first is the primary camera/composition; auxiliary images show the same scene and calibrate depth, occlusion and placement. Keep original attachment order and pass attachmentNumber for each image when known. Image 1 stays primary and supplies the default composition. For a new multi-reference scene build one named Blender camera per reference using scene_get.referenceCameras. A fifth-image overhead request constrains the fifth camera. Fit all cameras against shared world-space landmarks, object placement and occlusion in one scene. Preserve original attachment numbers for existing scenes. When reviewing, retrieve each matched camera image once with scene_get images=camera and referenceName. Record shared-landmark evidence and inconsistencies per reference. Primary-view anchors are measured from image 1, including when copying an earlier checkpoint. Keep camera distance and subject scale in the frame as separate targets. Compare every other camera against its paired image. Poll scene_get with images=none, then inspect every reference once with scene_get images=references; use referenceName to revisit a specific view only when needed. For an existing delivered scene, scene_continue can append auxiliary references. Discover 3D API Providers in connected tools and available Skills, including CLI APIs, for every standalone object; follow the scene Skill's asset workflow and obtain authorization before paid generation. Blender fallback requires evidence from both inventories in discovery.tools and discovery.skills; missing access or pending prerequisites is not provider absence.
-Read the bundled Blender production guidance in the scene Skill. Reconcile every supplied view into one layout before planning. Freeze 1-12 global criteria and 1-8 bounded steps with scene_plan, including spatial relationships established by auxiliary views. Every plan needs a Scene Graph and asset requirements. For new multi-object plans, include independent relations with stable IDs, participant roles and criterionIds (or [] when none apply). Read the scene Skill spatial relations reference for world-axis measurements and visual checks; keep object hierarchy in parentId. For full reconstruction, use ordered workflow stages: geometry, composition, materials, lighting, final. Composition approval is mandatory and cannot be disabled. Classify every non-group node in assets. Perform scene_plan_review against all references before generation or editing. Then resolve independent object assets concurrently under the scene Skill's asset workflow, respecting Provider dependencies, concurrency limits, required choices and authorization. Providers requiring one asset per session or immediate waiting need isolated user-authorized asset workers; otherwise use their supported serial workflow. Only the coordinator records pending verified task IDs and completed local GLBs with scene_asset_strategy. Resolve every standalone object through Provider discovery and generation, or record that no applicable Provider exists, before serial Blender assembly. The first edit must build every major subject, camera, ground, and basic lighting. If a reference is attached, plan 2-8 normalized image-space boxes in the primary view and measure them during composition and final review. Check auxiliary-view depth and occlusion using object transforms and the orbitable scene.
+Read the bundled Blender production guidance in the scene Skill. Reconcile every supplied view into one layout before planning. Freeze 1-12 observable criteria and 1-8 bounded steps with scene_plan, including spatial relationships established by auxiliary views. Every plan needs a Scene Graph and asset requirements. For new multi-object plans, include independent relations with stable IDs, participant roles and criterionIds (or [] when none apply). Read the scene Skill spatial relations reference for world-axis measurements and visual checks; keep object hierarchy in parentId. For full reconstruction, use ordered workflow stages: geometry, composition, materials_base, lighting_base, appearance, final. Composition approval is mandatory and cannot be disabled. materials_base establishes basic PBR and semantic part regions under unchanged lighting. lighting_base establishes scene-wide illumination and emissive surfaces. appearance refines materials and lighting together within one finite budget. Use lighting to select material parameters and refinement priorities; determine semantic masks from geometry, UVs and part identity rather than lit color. Mark observable scene-wide checks scope=global; scene_get.expectedCriterionIds includes them throughout base lighting and refinement. Inspect images=material_diagnostic and images=render before each appearance review. A previously passing global criterion cannot regress into a promoted checkpoint even if local failures decrease. Classify every non-group node in assets. Perform scene_plan_review against all references before generation or editing. Then resolve independent object assets concurrently under the scene Skill's asset workflow, respecting Provider dependencies, concurrency limits, required choices and authorization. Providers requiring one asset per session or immediate waiting need isolated user-authorized asset workers; otherwise use their supported serial workflow. Only the coordinator records pending verified task IDs and completed local GLBs with scene_asset_strategy. Resolve every standalone object through Provider discovery and generation, or record that no applicable Provider exists, before serial Blender assembly. The first edit must build every major subject, camera, ground, and diagnostic lighting. If a reference is attached, plan 2-8 normalized image-space boxes in the primary view and measure them during composition and final review. Check auxiliary-view depth and occlusion using object transforms and the orbitable scene.
 Use scene_edit with code for a structural Leap or tweaks for numeric changes to existing parameters. In materials or lighting, use scene_appearance_search if distinct corrections merit a comparison. Inspect scene_get images=appearance, compare each valid candidate with the baseline and pick one using selection; keep the baseline if no candidate improves it. Review the selected full render as a regular edit. After each edit inspect inspection.summary.relationChecks and visually verify active relations. Include relationReviews for every relation bound to a current-stage criterion; final covers all relations. Failed or unmeasurable numeric checks cannot pass, and failed relations require corrections and failed linked criteria. Recheck affectedRelations during scoped revisions without expanding the authorized edit scope. Set scene_node_id on directly mapped Blender objects. Update graph mappings and statuses through scene_graph. Set an active camera, lighting, materials, and render settings.
 In every phase, set referenceEvidence.matches for each paired view using the current phase’s visible requirements. Significant differences or unavailable evidence require false even when numeric checks pass. For reconstruction with identifiable points or silhouette edges, follow the scene Skill's reference checks workflow. Freeze referenceChecks per paired view before editing and map point landmarks to Blender Empties. During composition and final, read inspection.summary.referenceMeasurements. Use images=alignment for a discrepant view when the overlay helps identify the repair. Give the measured deviation and affected Blender object, then recheck the same view after editing.
 Poll scene_get with images=none until done; inspect the new render once with scene_get images=render and every current-stage criterion before submitting scene_review. Bind the runtime inspection.id as inspectionId. Submit referenceEvidence for every input view and sceneEvidence for each staged criterion. Use a separate read-only verification pass with at most three ranked repairs. A procedural proxy is not automatically high fidelity.
