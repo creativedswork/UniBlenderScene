@@ -99,8 +99,9 @@ requires user approval. Holons do not reconcile incompatible object versions.
    through regions, objects and distinctive parts. Pair text with images:
    direct attention to details, explain supported identity/function/structure
    and distinguish observation, inference, user decision and unresolved content.
-   Resolve view conflicts under scene interpretation. Present the reviewable
-   description for confirmation before `scene_plan` or construction; reuse
+   Extract defining reference relationships and resolve view conflicts under
+   [Scene interpretation](references/scene-interpretation.md). Present the
+   reviewable description for confirmation before `scene_plan` or construction; reuse
    existing confirmation within its scope. That confirmation does not approve
    geometry or composition.
 3. **Freeze and verify the target.** Read planning and the applicable asset,

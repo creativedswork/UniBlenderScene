@@ -50,6 +50,14 @@ face; tune illumination in `lighting_base` and refine material/light response
 together in `appearance`. Identify semantic part regions independently of
 lighting; inspect neutral material diagnostics and intended scene lighting.
 
+Carry each defining relationship from the interpretation into an observable
+criterion. Bind scale, depth and occlusion relationships to geometry or
+composition using independent relations and reference checks where applicable.
+Bind defining material distinctions to `materials_base`. For defining visual
+effects, use [appearance targets](appearance-workflow.md) and bind the criterion
+to the first lighting review and subsequent appearance reviews. Use a global
+criterion when an effect defines the overall frame.
+
 The first edit builds every major subject, ground, basic lighting and every
 named `referenceCameras` camera in one recognizable blockout. Fit each camera to
 its paired image, keep camera 1 active and preserve camera names. Later edits
@@ -127,6 +135,10 @@ verify zone relationships and camera evidence independently.
 Check participant roles, world axes, tolerances, criterion bindings, wall
 planes, depth and occlusion. Verify that resolved conflicts were transferred to
 the stored target, not reintroduced as contradictory requirements.
+In `stage_checklists`, cite each defining relationship ID, its reference, the
+stored criterion and the first stage that reviews it. Fail this check when a
+defining relationship lacks an observable pass condition or a review in the
+stage responsible for it.
 
 List actual omissions in `unmappedVisualElements` and mark `coverage` false.
 Explain deliberately excluded conflicting features in `referenceEvidence`;

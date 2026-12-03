@@ -18,11 +18,14 @@ Geometry and composition precede this sequence. Each stage has an explicit
 1–8 round budget. Structural approval remains mandatory; appearance edits
 cannot change geometry, object placement or approved cameras.
 
-For a new reference reconstruction, plan two to four defining effects before
-composition. Submit `appearanceTargets` in `scene_plan`. Each target names an
-existing appearance criterion, its paired `reference`, a normalized `targetBox`
-and a `protectedBox` that should retain its appearance while the target changes.
-Put the observable pass condition for both regions in the criterion description.
+For a new reference-led appearance plan, map the defining visual effects from
+[scene interpretation](scene-interpretation.md#identify-the-relationships-that-define-the-look)
+to `appearanceTargets` in `scene_plan` before composition. Reuse their IDs.
+Each target names an existing appearance criterion, its paired `reference`,
+a normalized `targetBox` and a `protectedBox` for a related region that needs
+to retain the specified contrast, hue or readability. Write the pass condition
+for both regions in the criterion description. For world mode, judge the
+selected visual relationship from the paired view at its planned scope.
 Use `geometryNodeIds` for openings, blockers or receivers that must be checked
 before composition approval. Add `lightingHypotheses` with stable IDs, linked
 targets, visible or inferred source status, and reference evidence such as a
@@ -51,8 +54,14 @@ threshold. `lighting_base`, `appearance` and final include these criteria even
 when they are omitted from a stage's `criterionIds`; read
 `scene_get.expectedCriterionIds` for the complete active set.
 
-Review global goals before local details. A formerly passing global criterion
-that fails prevents checkpoint promotion, regardless of local node gains.
+From the first color render, compare the full paired frame before local crops.
+During `materials_base`, check the planned material relationships in the neutral
+diagnostic and the palette under the current scene lighting. Starting with the
+first `lighting_base` review, check where the light falls and whether the
+target and protected regions read together. When a planned effect includes both
+a visible source and its lighting on a receiver, require both before passing.
+A formerly passing global criterion that fails prevents checkpoint promotion,
+regardless of local node gains.
 Quantitative display-brightness measures are diagnostic evidence, not fidelity
 scores. The service enforces submitted verdicts; the host must still rescan
 original references for omissions beyond the frozen criteria.

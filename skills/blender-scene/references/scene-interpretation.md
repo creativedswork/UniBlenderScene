@@ -114,6 +114,23 @@ construction. Prefer discriminating details over repeated generic adjectives.
 The description need not specify dimensions or an automated test for every
 detail; retain the image as evidence for its appearance.
 
+## Identify the relationships that define the look
+
+For a reference-led scene, include two to four defining relationships in the
+interpretation before planning. Use fewer when the reference and request support
+only a simpler target. Start with the primary reference and cross-check compatible
+evidence in the auxiliary views. For each relationship, record a short ID,
+reference and location, the regions or subjects involved, and a visible pass
+condition. Describe an observable relationship, such as how a near silhouette
+overlaps a distant landmark or how a lit surface separates from adjoining shadow.
+
+For appearance, identify the area to match and an adjacent or otherwise related
+area whose contrast, hue or readability must hold. Trace the visible effect from
+its source through any opening or blocker to its receiver when supported. Mark
+inferred sources explicitly. A window-light relationship could require a warm
+patch on the floor with a readable, cooler adjacent wall. Name scale cues or
+depth ordering for spatial relationships. Use these IDs in the planning handoff.
+
 ## Use knowledge as a reasoned interpretation
 
 Separate four kinds of statements in the description:
