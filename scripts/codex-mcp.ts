@@ -1,6 +1,7 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ErrorCode, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { ensureManagedService, localOrigin, readCurrentPluginVersion } from "./managed-local.js";
+import { readViewerResource, WIDGET_URI } from "../src/service/viewer-resource.js";
 
 const transport = new StdioServerTransport();
 let startup: Promise<void> | undefined;
@@ -32,6 +33,11 @@ function post(message: JSONRPCMessage, activeVersion: string) {
 }
 
 async function forward(message: JSONRPCMessage) {
+  if ("id" in message && "method" in message && message.method === "resources/read" && message.params?.uri === WIDGET_URI) {
+    // The installed viewer is available even while Blender or the scene service is busy.
+    await transport.send({ jsonrpc: "2.0", id: message.id, result: await readViewerResource(localOrigin) });
+    return;
+  }
   const isInitialize = "method" in message && message.method === "initialize";
   const currentVersion = readCurrentPluginVersion();
   if (isInitialize || syncedVersion !== currentVersion) {

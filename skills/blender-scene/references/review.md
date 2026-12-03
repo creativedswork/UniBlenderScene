@@ -20,7 +20,15 @@ high-resolution local view when its visible pixels are insufficient.
 
 ## Local geometry and global composition
 
-During geometry, inspect `images: "local_crops"` and
+In world mode, compare the gray scene with the planned layout from above and
+from representative ground-level positions. Use the structural preview or
+diagnostic cameras when the default view leaves a relationship unclear. Check
+connections, relative scale and key sightlines against the planned criteria.
+After holon assembly, repeat the route and boundary checks in the parent scene.
+A missing critical connection fails its layout criterion even at a high visual
+score. Base the visual score on the planned scene.
+
+During geometry with an inventory, inspect `images: "local_crops"` and
 `inspection.summary.referenceMeasurements`. The local panels compare each
 prominent reference crop, matching render crop and 45%/55% blend. Update the
 per-asset/part `nodeChecklist`; inventory-backed geometry acceptance requires
@@ -35,16 +43,17 @@ with its baseline; expand the comparison when dependencies expand.
 During composition, discrete `object`, `prototype` and
 `procedural_architecture` meshes are frozen. Continuous terrain relief,
 scatter distribution, child assembly and object/camera placement remain
-tunable. Inspect `images: "alignment"` and the five gray review views.
+tunable. Inspect the five gray review views and use `images: "alignment"` for
+required frame matches or optional framing diagnostics.
 Alignment panels blend 45% original reference and 55% appearance render; they
 supplement gray structural evidence rather than replacing it.
 
 Check silhouettes, anchors, global layout, depth and occlusion. Recheck
-previously passing views after editing. Coarse primary silhouette/box failures
-gate geometry exit; failed or unmeasurable checks block composition and final
-regardless of visual score. Composition reaches user confirmation only after
-its checklist and alignment gates pass, unless a returned gap decision requires
-an explicit user choice.
+previously passing views after editing. For required reference views, apply
+the stage's image measurements. Required checks that fail or lack measurements
+block composition and final regardless of visual score. Composition reaches
+user confirmation when its criteria and required checks pass. Follow the
+returned decision when gaps remain.
 
 ## Submit a review
 
@@ -54,18 +63,20 @@ exact current iteration. Include:
 - Every current-stage criterion exactly once; final covers all criteria.
 - Observed evidence, visual score, regressions, whether gaps are repairable and
   one bounded next action. Provide at most three ranked `repairs`.
-- One `referenceEvidence` observation and explicit `matches` verdict per stored
-  reference. Explain the scope of any resolved exclusions. Actual significant
-  differences relevant to the selected target, or unavailable comparison, fail.
+- One `referenceEvidence` observation per stored reference. Give an explicit
+  `matches` verdict for reconstruction or a required world view. Explain
+  resolved exclusions and fail required comparisons with significant differences
+  or unavailable evidence. In world mode, fail missing required spatial features
+  in the corresponding layout criteria.
 - For staged work, one `observations` entry per criterion with graph node ID,
   target, actual observation, visual evidence and runtime `sceneEvidence` or an
-  explicit limitation. `referenceView` names a stored reference asset.
+  explicit limitation. Cite a stored `referenceView` when the criterion uses it.
 - For failed items, reason, concrete correction and a rerender acceptance check.
 
 When `referenceInventory` exists, cover every active node in
 `scene_get.expectedChecklistNodeIds` with `nodeChecklist`. Verify real mesh
-presence in `nodeBounds`, placement/framing against `targetBox` and
-`referenceMeasurements`, and fidelity against selected `visualTraits`.
+presence in `nodeBounds` and fidelity against selected `visualTraits`.
+Use `targetBox` and `referenceMeasurements` for required frame matches.
 Object presence or a broad passing box does not establish likeness.
 Missing geometry, failed measurements or violated traits require
 `passed: false` and a correction; a high global score cannot override them.

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -129,4 +130,29 @@ test("local gains cannot promote a checkpoint with a newly failed global criteri
   assert.equal(readFileSync(store.path(scene, "current.blend"), "utf8"), "readable baseline");
   assert.equal(scene.reviews.at(-1)!.criteria.find(item => item.id === "coverage")!.passed, false);
   assert.equal(scene.stageAllowances!.appearance!.spent, 2);
+});
+
+test("a passing global criterion cannot compensate for losing a protected appearance region", async () => {
+  const { store, scene, blender } = await fixture();
+  scene.workflowIndex = 3;
+  scene.compositionApproved = true;
+  scene.plan!.appearanceTargets = [{ id: "cube", criterionId: "detail", reference: "reference",
+    targetBox: [0.25, 0.25, 0.75, 0.75], protectedBox: [0, 0.75, 1, 1] }];
+  for (const [protectedPassed, checkpoint, criteria] of [
+    [true, "protected floor", ["detail", "coverage"]],
+    [false, "lost floor", ["coverage", "contrast"]],
+  ] as const) {
+    blender.value = checkpoint;
+    store.edit(scene.id, "pass");
+    await store.settled(scene.id);
+    store.recordAppearanceInspection(scene, "materialDiagnostic");
+    store.recordAppearanceInspection(scene, "sceneRender");
+    const evidenceId = randomUUID();
+    scene.inspection!.appearanceEvidence = [{ id: evidenceId, targetId: "cube", file: scene.render!,
+      columns: [], inspected: true }];
+    store.review(scene.id, { ...review(store, scene, [...criteria]), visualScore: protectedPassed ? 80 : 99,
+      appearanceFindings: [{ targetId: "cube", evidenceId, targetPassed: true, protectedPassed }] });
+  }
+  assert.equal(scene.best!.iteration, 1);
+  assert.equal(readFileSync(store.path(scene, "current.blend"), "utf8"), "protected floor");
 });

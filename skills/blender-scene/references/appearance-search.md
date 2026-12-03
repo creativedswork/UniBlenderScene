@@ -16,7 +16,9 @@ the selected full scene under both neutral and intended lighting.
 
 Poll `scene_get images=none`, then read `images: "appearance"` once. Compare
 valid previews against criteria and reference. Select `baseline` if none
-improves it. Submit `selection: { searchId, candidateId }` with
+improves it. For changes affecting a second angle, pass its paired
+`referenceName` when starting the search and read `images=appearance` with
+that `referenceName` before selecting. Submit `selection: { searchId, candidateId }` with
 `appearanceSearch.id` and the selected candidate. Selection spends one edit
 round. Inspect the full result and submit normal `scene_review` before another
 edit or search. A candidate preview alone is not stage acceptance.

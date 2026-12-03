@@ -101,6 +101,9 @@ createServer(socket => socket.once("data", () => {
     assert.notEqual(newPid, oldPid);
     await until(() => !listeners(port).length && !listeners(bridgePort).length, "The service or bridge stayed up after going idle");
 
+    const viewer = await upgraded.readResource({ uri: "ui://uni-blender-scene/viewer.html" });
+    assert.equal(viewer.contents[0]?.mimeType, "text/html;profile=mcp-app");
+    assert.deepEqual(listeners(port), [], "Reading the installed viewer does not start the scene service");
     checkSceneTools((await upgraded.listTools()).tools);
     assert.notEqual((await readManaged()).pid, newPid);
   } catch (error) {

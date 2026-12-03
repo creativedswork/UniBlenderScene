@@ -101,10 +101,20 @@ release ZIP (or after running `npm ci && npm run build` in a source checkout):
 
 ## Scene workflow
 
+If your client supports video attachments, attach an MP4, MOV, WebM or MKV
+video up to 200 MB. You can also give the agent an approved local path. The
+agent inspects sampled frames, chooses a primary view and useful alternate
+angles, then uses them as references for one scene. Video input requires
+`ffmpeg` and `ffprobe` on the service host's PATH.
+
 The [scene Skill](skills/blender-scene/SKILL.md) guides a staged process:
 
-1. **Plan:** identify the main objects, spatial relationships and visual goals.
-2. **Build:** establish the full scene, then refine geometry and composition.
+1. **Plan:** identify the zones, spatial relationships and visual goals that
+   define the scene. Reference images guide layout and appearance. Request a
+   camera match when framing is part of the goal.
+2. **Build:** check the shared layout in gray from above and at ground level,
+   then refine geometry. For large worlds, recheck the full layout after
+   assembling the regions.
 3. **Confirm:** review the neutral gray scene from multiple views—including
    frozen reference landmark and silhouette edge checks when reconstructing from
    images—and approve composition before materials and lighting begin.

@@ -35,10 +35,18 @@ crops; do not leave this information only in a user-facing report.
    part is not directly observed; label any reconstruction of it as inferred.
    A visible count is not automatically the total count.
 
+For world construction, record the few spatial relationships that make the
+scene recognizable and coherent. Identify its zones, their connections and
+relative scale, and what should be visible from key positions. Treat compatible
+references as evidence for those relationships. Identify any inferred layout
+outside the frame and preserve it as adjustable design. Apply the camera
+framing of a reference as a requirement when the user asks to match that view.
+
 ## Resolve multi-view conflicts
 
-Keep the stored primary reference as the structural authority; image 1 is the
-default. Explicit user corrections take precedence within their stated scope.
+For reconstruction, use the stored primary reference as structural authority.
+For world construction, resolve differences using the user's intent and a
+coherent shared layout. Image 1 remains the default view. Explicit user corrections take precedence within their stated scope.
 Inspect each view independently before merging observations. Similar appearance
 alone does not establish that two subjects are the same object.
 
@@ -48,14 +56,14 @@ Classify differences by object and attribute:
 | --- | --- |
 | Perspective, occlusion, resolution or illumination explains it | Merge compatible evidence. Absence from a view is not proof of nonexistence. |
 | Time, pose or operating state differs | Describe the alternatives and use the authorized target state; ask only if a consequential state remains undecided. |
-| The same object's structure cannot satisfy both views | Use the clearly visible primary-view structure. Record the incompatible auxiliary feature as excluded from the target. |
+| The same object's structure cannot satisfy both views | Select the coherent structure required by the user. In reconstruction, use the clearly visible primary-view structure unless the user directs otherwise. Record the incompatible feature as excluded. |
 | The primary view hides a part | Supplement from auxiliary evidence only when support, connection, proportions and occlusion remain compatible with the primary structure. |
 | The primary feature is ambiguous and auxiliary evidence would change it | Mark the interpretation unresolved, propose a concrete choice and obtain confirmation before committing that structural choice. |
 
 Record each consequential conflict beside the relevant images or crops:
 object/attribute, observations and locations in each view, classification,
 selected interpretation, its authority, excluded feature and production impact.
-Apply the established primary-view policy without asking for approval again.
+Apply the selected interpretation without asking for approval again.
 Do not average incompatible shapes, clone the same object into separate zones,
 or move it between camera renders to satisfy mutually exclusive references.
 Distinct vignettes are valid only when the evidence or user decision identifies
@@ -70,8 +78,7 @@ coordinates for a feature absent from that image. Keep original image numbering,
 camera roles and reference files.
 
 Review against the selected target. Explain excluded reference differences in
-evidence so they are not mistaken for omissions or new construction defects;
-unrelated mismatches still fail. The service has no structured conflict-exclusion
+evidence to distinguish them from defects against the selected world or required camera. The service has no structured conflict-exclusion
 field. `primary_anchored` only scales auxiliary tolerances, and holon extraction
 does not reconcile incompatible versions. If mandatory per-view measurements or
 an existing frozen check still require the excluded structure, report the

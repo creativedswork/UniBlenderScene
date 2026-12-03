@@ -1,9 +1,13 @@
 ---
 name: blender-scene
-description: Build or refine Blender scenes, compare reference views and review renders. Use for scene production; use blender-setup for installation.
+description: Build or refine Blender scenes from text, reference images or video, compare reference views and review renders. Use for scene production. Use blender-setup for installation.
 ---
 
 # Blender scene workflow
+
+Default new construction to a coherent 3D layout. Use references to identify
+spatial requirements and appearance. Use [Planning](references/planning.md) to
+choose the reference mode and bind the checks.
 
 Use the host model for interpretation, planning, Python generation and visual
 review. The MCP service owns scene state, checkpoints, rendering and export.
@@ -20,10 +24,10 @@ For example, “俯瞰视角和第五张图一致” applies to Camera 5. Preser
 numbering, image IDs and asset names. Pass the user's request verbatim as
 `scene_create.prompt`; put inferred details and camera adjustments in the plan.
 
-For genuine structural conflicts, use clearly visible primary-view structure
-unless an explicit user correction overrides it. Auxiliary views supplement
-compatible missing information. Apply the detailed conflict procedure when
-interpreting references; carry its selected target into planning and review.
+Use the user's intended 3D layout to resolve structural conflicts in world
+construction. In reconstruction, use clearly visible primary-view structure
+and any explicit user correction. Apply the conflict procedure in
+[Scene interpretation](references/scene-interpretation.md).
 
 Discover the required tools before creation or resumption: `scene_plan`,
 `scene_plan_review`, `scene_edit`, `scene_get`, `scene_review`, `scene_preview`,
@@ -51,7 +55,7 @@ do not load every resource or production domain at activation.
 | Condition or next action | Read |
 | --- | --- |
 | New references or a change in target interpretation | [Scene interpretation](references/scene-interpretation.md) |
-| Submit or independently verify a plan | [Planning](references/planning.md) |
+| Select the reference mode, submit or independently verify a plan | [Planning](references/planning.md) |
 | Plan asset routes, discover Providers, generate or import assets | [Assets](references/assets.md) |
 | Image reconstruction needs inventories or measurements | [Reference checks](references/reference-checks.md) |
 | Plan or review independent spatial relations | [Relations](references/relations.md) |
@@ -61,7 +65,7 @@ do not load every resource or production domain at activation.
 | Review current node fidelity, relations or reference evidence | [Review](references/review.md) |
 | Prepare a structural preview or deliver an export | [Delivery](references/delivery.md) |
 | Materials/lighting need candidate comparison | [Appearance search](references/appearance-search.md) |
-| Plan appearance stages or edit after composition approval | [Appearance workflow](references/appearance-workflow.md) |
+| Plan reference lighting or appearance targets, or edit after composition approval | [Appearance workflow](references/appearance-workflow.md) |
 | An explicit finite structural revision is needed | [Revisions](references/revisions.md) |
 | The next image batch approaches the context budget | [Image history](references/image-history.md) |
 | User-authorized host subagents are available | [Orchestration](references/orchestration.md) |
@@ -78,12 +82,14 @@ requires user approval. Holons do not reconcile incompatible object versions.
 
 ## Execute the scene lifecycle
 
-1. **Create or resume.** For a new scene, supply all images in upload order,
-   up to six, retaining original 1-based `attachmentNumber` when exposed.
-   Use `reference` only for a single image. In local harnesses, pass an absolute
-   `local_path`, omit `file_id`, and use a directory allowed by
-   `LOCAL_REFERENCE_ROOTS`; copy only supplied attachments into approved
-   `.canova/runs/.../inputs/` when needed. Resolve missing images first.
+1. **Create or resume.** For video input, follow
+   [Video references](references/video-references.md) before calling `scene_create`.
+   For a new scene from still images, supply all images in upload order, up to
+   six, retaining original 1-based `attachmentNumber` when exposed. Use
+   `reference` only for a single image. For local attachments, pass an absolute
+   `local_path` in a directory allowed by `LOCAL_REFERENCE_ROOTS` and omit
+   `file_id`. Copy only supplied attachments into approved
+   `.canova/runs/.../inputs/` when needed. Resolve missing references first.
    Use `scene_continue` only for a user-requested refinement of a delivered
    scene; auxiliary images append without replacing the existing primary.
 2. **Read the inputs and interpret.** Poll jobs with `scene_get images=none`;
@@ -117,6 +123,8 @@ requires user approval. Holons do not reconcile incompatible object versions.
 5. **Inspect and review.** Poll metadata until completion, then inspect the new
    render once. Use review guidance for exact inspection/criterion bindings,
    local crops, paired views, node checklists, measurements and relations.
+   In world mode, review the first shared layout from above and at ground level.
+   Use the structural preview when the main render leaves layout unclear.
    Recheck geometry views after each edit, including affected dependencies.
    A higher score or promoted checkpoint is not stage approval.
    Submit `scene_review` with actual evidence and a concrete bounded correction.

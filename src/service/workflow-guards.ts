@@ -286,8 +286,14 @@ export function validateReferenceInventory(
   assets: AssetRequirement[],
   checks: { id: string; reference: string; nodeId: string; kind: string; objectName?: string }[],
   delegatedHolonGroupIds: Set<string>,
+  selective = false,
 ): ReferenceViewInventory[] {
-  if (
+  if (selective) {
+    if (new Set(inventory.map(view => view.reference)).size !== inventory.length ||
+        inventory.some(view => !availableReferences.includes(view.reference) || !view.elements?.length)) {
+      throw new Error("World referenceInventory needs unique supplied views with nonempty visual element lists.");
+    }
+  } else if (
     inventory.length !== availableReferences.length ||
     new Set(inventory.map((v) => v.reference)).size !== availableReferences.length ||
     availableReferences.some((ref) => !inventory.some((v) => v.reference === ref && v.elements?.length > 0))
@@ -360,7 +366,7 @@ export function validateReferenceInventory(
       }
     }
 
-    if (pairedSet.has(view.reference)) {
+    if (!selective && pairedSet.has(view.reference)) {
       const assetKindByNode = new Map(assets.map((a) => [a.nodeId, a.kind]));
       for (const [nodeId, promList] of prominentByNode.entries()) {
         const node = graphById.get(nodeId)!;
@@ -420,6 +426,8 @@ export function validateReferenceInventory(
 
     return { reference: view.reference, elements };
   });
+
+  if (selective) return normalized;
 
   for (const asset of assets) {
     if (!DISCRETE_ASSET_KINDS.has(asset.kind)) continue;

@@ -18,6 +18,17 @@ Geometry and composition precede this sequence. Each stage has an explicit
 1–8 round budget. Structural approval remains mandatory; appearance edits
 cannot change geometry, object placement or approved cameras.
 
+For a new reference reconstruction, plan two to four defining effects before
+composition. Submit `appearanceTargets` in `scene_plan`. Each target names an
+existing appearance criterion, its paired `reference`, a normalized `targetBox`
+and a `protectedBox` that should retain its appearance while the target changes.
+Put the observable pass condition for both regions in the criterion description.
+Use `geometryNodeIds` for openings, blockers or receivers that must be checked
+before composition approval. Add `lightingHypotheses` with stable IDs, linked
+targets, visible or inferred source status, and reference evidence such as a
+shadow boundary, light pool or reflection. Revisit inferred sources when the
+render provides contradictory evidence.
+
 Determine semantic regions from part identity, topology, UVs and reference
 detail. Scene lighting affects perceived color, roughness, reflections,
 emission and which materials need refinement. Do not derive semantic masks
@@ -45,6 +56,25 @@ that fails prevents checkpoint promotion, regardless of local node gains.
 Quantitative display-brightness measures are diagnostic evidence, not fidelity
 scores. The service enforces submitted verdicts; the host must still rescan
 original references for omissions beyond the frozen criteria.
+
+For each active target in base lighting, appearance or final review, call
+`scene_appearance_evidence` with the current `inspectionId` and `targetId`.
+Poll `scene_get images=none`, then read `images=appearance_evidence` with
+`appearanceTargetId`. The panel shows target and protected crops from the
+reference, current render and previous best when available. If a cause is
+unclear, request one diagnostic with that target: `lights_off` takes a linked
+`lightId` and the actual Blender light `objectNames`; `compositor_off` tests the
+scene with compositing disabled. Compare the two diagnostic columns under the
+same render settings. Light-off does not disable emissive geometry. Use the
+existing neutral image to inspect material regions. Diagnostics do not spend
+an edit round.
+
+Submit `appearanceFindings` with the target ID, returned evidence ID, and
+separate `targetPassed` and `protectedPassed` verdicts. Both regions need
+passing evidence before the criterion can pass. Use `lightingAssessment` to
+record a supported, uncertain or rejected hypothesis with the observed effect.
+If a comparison is unavailable, mark the criterion failed and describe what
+evidence would resolve it. New renders require fresh evidence.
 
 If a global goal fails, identify the affected regions and material/light
 dependency, correct them together, then repeat the full-view check. Compare

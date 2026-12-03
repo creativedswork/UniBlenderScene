@@ -22,7 +22,7 @@ function setup(capability: object, webViewer = true, failRequest = false) {
     return nodes.get(id);
   };
   let requests = 0;
-  const context = createContext({ el, updateSelectionBox() {}, artifact() {}, receive() {},
+  const context = createContext({ el, browserStateUrl: "", updateSelectionBox() {}, artifact() {}, receive() {},
     message(text: string) { el("message").textContent = text; },
     connectThreeRT: async () => { throw new Error("Live connection failed"); },
     app: { callServerTool: async () => {

@@ -11,7 +11,14 @@ Keep normal single-room, tabletop, or single-landmark requests without distinct 
 
 ---
 
-## Reconciling multi-view references vs. AI concept image sets
+## Select the reference mode
+
+For world construction, use `referenceMode: "world"`. Set the layout criteria
+for the parent before planning local zones. Use references to locate shared
+terrain, major routes and landmarks, and place inferred areas so the world
+fits together. Use camera-zone framing checks for explicitly required views.
+
+### Reconstruction
 
 Before freezing `scene_plan`, inspect whether multiple supplied references come from **one strict Euclidean 3D space** (real photography / CAD / renders of one model) or a **thematic AI concept set** (where alley width, floor count, or distant skyline varies across shots):
 
@@ -40,17 +47,21 @@ limitation before extracting or constructing child scenes.
    - `worldBounds`: 3D `[min, max]` box in parent world meters. Child geometry outside `worldBounds` (+ 0.5 m XY / 1.0 m Z tolerance) blocks `scene_review`.
    - `localOrigin`: `[x, y, z]` world point mapped to `(0, 0, 0)` inside the child scene.
    - `groundMargin`: read-only terrain margin around `worldBounds` (default `4.0` m) so buildings and piers sit flush on real terrain slopes.
-   - `pairedReference`: optional parent reference asset (`"reference"`..`"reference-6"`) when a holon represents the local zone framed by a specific reference camera (Camera-Zone Holon). `scene_extract_substrate` copies that reference into child slot 0 (`reference`) and locks `Holon_Main_Camera` to the exact translated pose and aspect ratio of the parent's `Reference Camera N`, guaranteeing 1:1 pixel equivalence when assembled back into the parent scene.
+   - `pairedReference`: use for a zone whose camera framing is required. This is the optional parent reference asset (`"reference"`..`"reference-6"`) when a holon represents the local zone framed by a specific reference camera (Camera-Zone Holon). `scene_extract_substrate` copies that reference into child slot 0 (`reference`) and locks `Holon_Main_Camera` to the exact translated pose and aspect ratio of the parent's `Reference Camera N`, guaranteeing 1:1 pixel equivalence when assembled back into the parent scene.
    - `ports`: optional boundary connection points (`road`, `gate`, `bridge`, `waterway`, `sightline`, `contact`) with `worldPosition`, `worldDirection`, and `tolerance`. Tag matching child port Empties or meshes with `obj["scene_port_id"] = port.id` and orient local `+Y` along `worldDirection`.
    - `croppedReferences`: optional normalized `[left, top, right, bottom]` crops of parent references so child reviews see crisp local detail instead of tiny distant pixels (up to 5 crops when `pairedReference` occupies slot 0).
-3. Run `scene_plan_review` before any scene mutation.
+3. For a world plan, bind the shared terrain, connections and key sightlines to
+   geometry criteria. Bind the cross-zone route and boundary checks to
+   composition. Run `scene_plan_review` before any scene mutation.
 
 ### Stage 1 — Shared substrate first (`scene_edit` on parent)
 
 Build the continuous world substrate in the parent scene's first geometry edit:
 
 - Continuous heightfield terrain, carved riverbeds/coastlines, continuous road ribbons, primary camera(s), directional `SUN` light, and any `background_envelope` sky/mountain shell (`obj["scene_role"] = "background_envelope"`).
-- Review this substrate iteration or proceed directly while in `edit`/`review` once `current.blend` exists (`iteration >= 1`), then extract child substrates.
+- Review the world layout from above and from a representative ground-level
+  position before extracting child substrates. Use the review to correct route,
+  scale and sightline problems while the shared foundation is easy to change.
 
 ### Stage 2 — Bounded subscene extraction & two-beat `Generator ↔ Critic` waves
 
@@ -86,7 +97,7 @@ Once every child holon reaches `completed` (or user-accepted `best_effort`), cal
 
 ### Stage 4 & Stage 5 — Global composition gate, unified atmosphere & delivery
 
-1. Inspect assembled parent renders and five-view structural evidence (`background_envelope` shells stay visible in `review-main.png` and are automatically hidden in the four exterior orthographic/perspective views so distant mountain domes never occlude the valley).
+1. Walk the planned route through the assembled world and inspect the parent renders and five-view structural evidence (`background_envelope` shells stay visible in `review-main.png` and are automatically hidden in the four exterior orthographic/perspective views so distant mountain domes never occlude the valley).
 2. **Mandatory human gate**: Root-scene `composition` ALWAYS pauses at `awaiting_review` for explicit user confirmation via `scene_review_decision`.
 3. Complete unified global `materials`, `lighting` (world sky, height fog / volumetric shafts tagged with `sceneRole: "volume_effect"` and `status: "effect_only"` when meshless), and `final` review, then `scene_bake` and `scene_export`.
 

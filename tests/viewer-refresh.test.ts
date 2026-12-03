@@ -9,7 +9,7 @@ import { transformSync } from "esbuild";
 const source = ts.createSourceFile("widget.ts", readFileSync("src/viewer/widget.ts", "utf8"), ts.ScriptTarget.Latest, true);
 const handlers = source.statements.filter((statement) =>
   ts.isFunctionDeclaration(statement) && ["receive", "refreshScene"].includes(statement.name?.text ?? "") ||
-  statement.getText(source).startsWith("app.ontoolresult ="));
+  /^app\.ontool(input|result) =/.test(statement.getText(source)));
 const code = transformSync(handlers.map((statement) => statement.getText(source)).join("\n"), { loader: "ts" }).code;
 
 const scene = (stage: string, iteration: number) => ({
@@ -31,21 +31,22 @@ function setup(latest = scene("completed", 7), failRender = false) {
   let refreshes = 0;
   let nativePreviews = 0;
   const timers = new Map<number, () => void>();
-  const app = { ontoolresult: undefined as any, callServerTool: async (input: any) => {
+  const app = { ontoolinput: undefined as any, ontoolresult: undefined as any, callServerTool: async (input: any) => {
     assert.equal(input.name, "scene_get"); assert.equal(input.arguments.images, "none");
+    assert.equal(input.arguments.viewerState, true);
     refreshes++;
     return { structuredContent: latest };
   } };
   const context = createContext({ app, el, browserStateUrl: "", console: { error() {} },
     document: { createElement: () => ({}) },
     assetURL: (name: string) => failRender || name === "render" ? Promise.reject(new Error("Expired asset")) : Promise.resolve("blob:current-render"),
-    referenceViews: () => [], renderGraph() {}, showReference() {}, setMode() {}, dispose() {}, updateThreeRT() {},
+    referenceViews: () => [], renderGraph() {}, updateNodePreview() {}, showReference() {}, setMode() {}, dispose() {}, updateThreeRT() {},
     showPreview() { nativePreviews++; },
     message: (text: string) => { el("message").textContent = text; },
     setTimeout: (callback: () => void) => { timers.set(1, callback); return 1; },
     clearTimeout: (id: number) => timers.delete(id),
   });
-  runInContext(`let snapshot, viewer, timer, graphNodes = [], loadedURL = "", mode = "render";
+  runInContext(`let snapshot, requestedSceneId, viewer, timer, graphNodes = [], loadedURL = "", mode = "render";
     let referenceListKey = "", reviewImagesKey = "", selectedNodeId = "", preferredBackend;
     let liveViewer, liveWanted = false, liveStatus = "";
     const expanded = new Set();
@@ -64,6 +65,16 @@ test("opening a saved approval card refreshes to the current scene and render", 
   assert.equal(fixture.el("render").src, "blob:current-render");
   assert.equal(fixture.el("empty").style.display, "none");
   assert.equal(fixture.el("review-panel").hidden, true);
+});
+
+test("an approval card recovers from a truncated host result using its tool input", async () => {
+  const fixture = setup();
+  fixture.app.ontoolinput({ arguments: { sceneId: "scene_fixture" } });
+  await fixture.app.ontoolresult({ content: [{ type: "text", text: '{"content":[' }] });
+  await new Promise<void>((done) => setImmediate(done));
+  assert.equal(fixture.refreshes(), 1);
+  assert.equal(runInContext("snapshot.iteration", fixture.context), 7);
+  assert.equal(fixture.el("render").src, "blob:current-render");
 });
 
 test("an idle approval card continues polling for approval recorded outside the card", async () => {

@@ -55,6 +55,29 @@ named `referenceCameras` camera in one recognizable blockout. Fit each camera to
 its paired image, keep camera 1 active and preserve camera names. Later edits
 refine bounded parts without deleting the complete composition.
 
+## World layout
+
+Use `referenceMode: "world"` for new scene construction, including when
+references guide the world. Use `referenceMode: "reconstruction"` when the
+user requests a faithful reconstruction. Keep explicit camera matches scoped
+to the requested views.
+
+In world mode, bind a short list of observable spatial requirements to
+`layoutCriterionIds`. Use the Scene Graph and independent relations for
+connections, relative size, support, occlusion or landmarks that are relevant
+to the scene. Describe the input evidence and any consequential inference.
+Specify an overhead or orbit view and representative ground-level positions
+that expose spatial errors. For an open world, plan a route through connected
+zones and use its viewpoints to check sightlines. Check traversability against
+the requested movement abilities when the scene is intended to be playable.
+
+Check these criteria during geometry and composition. A holon parent checks
+the shared layout in geometry and the assembled world in composition. Use
+`referenceChecks` for optional image diagnostics. When the user explicitly
+requests a camera match, list only the selected views in
+`requiredReferenceViews` and add a check for each one. Use a selective
+`referenceInventory` when asset sourcing needs reference crops.
+
 ## Image reconstruction
 
 For the primary image, freeze 2–8 major `referenceAnchors` as normalized
@@ -99,6 +122,8 @@ read-only subagent when available; otherwise perform the pass sequentially.
 Check `coverage`, `hierarchy`, `spatial` and `stage_checklists`, each with concrete
 evidence. Re-scan every original reference independently of the old inventory
 for omitted or merged subjects, parts, counts, text and spatial relationships.
+In world mode, check coverage against the selected scene requirements, then
+verify zone relationships and camera evidence independently.
 Check participant roles, world axes, tolerances, criterion bindings, wall
 planes, depth and occlusion. Verify that resolved conflicts were transferred to
 the stored target, not reintroduced as contradictory requirements.

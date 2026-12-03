@@ -16,6 +16,7 @@ import { testBoundedRevisionGuard } from "./bounded-revision.integration.js";
 import { testGuardPerformance } from "./guard-performance.integration.js";
 import { testExperienceLibrary } from "./experience.integration.js";
 import { testCoupledAppearancePipeline } from "./appearance-workflow.integration.js";
+import { checkSceneTools } from "../scripts/check-mcp-tools.js";
 import { prepareSpatialTrial } from "./spatial.integration.js";
 import { testOpenWorldHolonPipeline, testCameraZoneHolonAndMaskBoxAlignment, testReferenceReconstructionV3Pipeline, testTopologyAssetRoutingV5Pipeline, testLocalGlobalFidelityV6Pipeline } from "./open-world-holon.integration.js";
 
@@ -122,7 +123,7 @@ try {
   const denied = await fetch(`${origin}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   assert.equal(denied.status, 401);
   await client.connect(transport);
-  const tools = await client.listTools(); assert.equal(tools.tools.length, 27);
+  const tools = await client.listTools(); checkSceneTools(tools.tools);
   const widget = await client.readResource({ uri: "ui://uni-blender-scene/viewer.html" });
   assert.ok("text" in widget.contents[0]! && widget.contents[0]!.text.includes("Blender scene"));
   const cameraInputs = await Promise.all([1, 2, 3, 4, 5].map(async attachmentNumber => {

@@ -512,8 +512,10 @@ Set `WIDGET_DOMAIN` only when using a separate UI origin.
 ## Configuration and access
 
 [`.env.example`](../.env.example) lists service and bridge settings.
-`FILE_DOWNLOAD_HOSTS` controls which HTTPS hosts may supply reference images;
-downloads have a 20 MB limit. The service serializes Blender operations for one
+`FILE_DOWNLOAD_HOSTS` controls which HTTPS hosts may supply reference attachments.
+The service accepts images up to 20 MB and videos up to 200 MB. For video input,
+install `ffmpeg` and `ffprobe` on the service host's PATH. Local attachments
+must be under `LOCAL_REFERENCE_ROOTS`. The service serializes Blender operations for one
 trusted operator. `scene_edit` runs Python with the Blender process's OS
 permissions, so use a dedicated account or container when hosting it.
 

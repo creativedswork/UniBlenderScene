@@ -46,8 +46,10 @@ export async function testOpenWorldHolonPipeline(
   const parentPlan = await call("scene_plan", {
     sceneId: parentId,
     summary: "Open-world valley decomposed into shared terrain substrate, north village holon, and pine grove holon",
+    referenceMode: "world",
+    layoutCriterionIds: ["valley_layout"],
     criteria: [
-      { id: "valley_layout", description: "Terrain, village, and pine grove match valley layout", severity: "blocker" },
+      { id: "valley_layout", description: "The terrain supports the village and grove in distinct valley zones", severity: "blocker" },
     ],
     steps: [
       "Build 120m valley terrain, 1300m horizon envelope, and valley fog volume",
@@ -55,10 +57,6 @@ export async function testOpenWorldHolonPipeline(
       "Assemble verified holons and complete global review and export",
     ],
     visualThreshold: 80,
-    referenceAnchors: [
-      { id: "village_anchor", description: "North village cluster", targetBox: [0.05, 0.1, 0.95, 0.9] },
-      { id: "horizon_anchor", description: "Valley floor and horizon", targetBox: [0.02, 0.05, 0.98, 0.95] },
-    ],
     graph: [
       { id: "terrain", label: "Valley Terrain", kind: "object", parentId: null, blenderObjectNames: ["Valley_Terrain"], description: "Shared 120m heightfield terrain", sceneRole: "terrain" },
       { id: "sky_dome", label: "Distant Alps Envelope", kind: "object", parentId: null, blenderObjectNames: ["Distant_Alps_Shell"], description: "1300m curved horizon shell", sceneRole: "background_envelope" },
@@ -196,7 +194,7 @@ scene.camera = cam
     iteration: 1,
     inspectionId: afterSub.inspection.id,
     criteria: [{ id: "valley_layout", passed: true, evidence: "Substrate terrain, horizon shell, and fog volume built" }],
-    referenceEvidence: [{ reference: "reference", observation: "Valley terrain base matches", matches: true }],
+    referenceEvidence: [{ reference: "reference", observation: "Overview informed the relative scale of the valley floor and horizon" }],
     observations: [{
       criterionId: "valley_layout",
       nodeId: "terrain",
@@ -651,11 +649,7 @@ result = {
     iteration: 2,
     inspectionId: assembledParent.inspection.id,
     criteria: [{ id: "valley_layout", passed: true, evidence: "Assembled village and 1000-tree grove match overview" }],
-    referenceEvidence: [{ reference: "reference", observation: "Complete valley layout", matches: true }],
-    referenceAlignment: [
-      { id: "village_anchor", renderBox: [0.06, 0.11, 0.94, 0.89], evidence: "Aligned" },
-      { id: "horizon_anchor", renderBox: [0.03, 0.06, 0.97, 0.94], evidence: "Aligned" },
-    ],
+    referenceEvidence: [{ reference: "reference", observation: "The assembled layout uses a wider overview camera", matches: false }],
     observations: [{
       criterionId: "valley_layout",
       nodeId: "terrain",
@@ -704,11 +698,7 @@ result = {
     iteration: 3,
     inspectionId: parentFinal.inspection.id,
     criteria: [{ id: "valley_layout", passed: true, evidence: "Final open-world valley complete" }],
-    referenceEvidence: [{ reference: "reference", observation: "Final match", matches: true }],
-    referenceAlignment: [
-      { id: "village_anchor", renderBox: [0.06, 0.11, 0.94, 0.89], evidence: "Aligned" },
-      { id: "horizon_anchor", renderBox: [0.03, 0.06, 0.97, 0.94], evidence: "Aligned" },
-    ],
+    referenceEvidence: [{ reference: "reference", observation: "The valley layout holds with the wider overview camera", matches: false }],
     observations: [{
       criterionId: "valley_layout",
       nodeId: "terrain",

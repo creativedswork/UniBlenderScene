@@ -13,14 +13,14 @@ bridge.onopenlink = async ({ url }) => {
   return browserMode === "blocked" ? { isError: true } : {};
 };
 const snapshot = await (await fetch(query.has("cameras") ? "/scene?cameras=1" : query.has("lightmap") ? "/scene?lightmap=1" : query.has("review") ? "/scene?review=1" : query.has("work") ? "/scene?work=1" : "/scene")).json();
-const inaccessible = (url: string | null) => url ? `http://127.0.0.1:1${new URL(url).pathname}` : null;
+const assetUrl = (url: string | null) => query.has("directAssets") || !url ? url : `http://127.0.0.1:1${new URL(url).pathname}`;
 const widgetSnapshot = {
   ...snapshot,
-  renderUrl: inaccessible(snapshot.renderUrl), bestRenderUrl: inaccessible(snapshot.bestRenderUrl),
-  reference: snapshot.reference ? { ...snapshot.reference, url: inaccessible(snapshot.reference.url) } : null,
-  references: snapshot.references?.map((image: { url: string }) => ({ ...image, url: inaccessible(image.url) })),
-  referenceCameras: snapshot.referenceCameras?.map((view: { renderUrl: string | null }) => ({ ...view, renderUrl: inaccessible(view.renderUrl) })),
-  artifacts: snapshot.artifacts.map((item: { name: string; url: string }) => ({ ...item, url: inaccessible(item.url) })),
+  renderUrl: assetUrl(snapshot.renderUrl), bestRenderUrl: assetUrl(snapshot.bestRenderUrl),
+  reference: snapshot.reference ? { ...snapshot.reference, url: assetUrl(snapshot.reference.url) } : null,
+  references: snapshot.references?.map((image: { url: string }) => ({ ...image, url: assetUrl(image.url) })),
+  referenceCameras: snapshot.referenceCameras?.map((view: { renderUrl: string | null }) => ({ ...view, renderUrl: assetUrl(view.renderUrl) })),
+  artifacts: query.has("renderOnly") ? [] : snapshot.artifacts.map((item: { name: string; url: string }) => ({ ...item, url: assetUrl(item.url) })),
 };
 const assetBuffers = new Map<string, Promise<Uint8Array>>();
 function loadAssetBytes(url: string): Promise<Uint8Array> {
@@ -57,6 +57,7 @@ bridge.oncalltool = async ({ name, arguments: args }) => {
   if (name !== "scene_view" || !request.asset) {
     return { content: [{ type: "text", text: "Scene progress" }], structuredContent: widgetSnapshot };
   }
+  if (query.has("directAssets")) return { isError: true, content: [{ type: "text", text: "MCP asset transport disabled for this test" }] };
   const input = request.asset;
   // Keep renderer startup out of the browser button checks.
   if (browserMode && input.name === "render-profile.json") return new Promise(() => {});
@@ -91,7 +92,9 @@ bridge.onrequestdisplaymode = async ({ mode }) => {
 };
 bridge.oninitialized = () => {
   void bridge.sendToolInput({ arguments: { sceneId: snapshot.id } }).then(() =>
-    bridge.sendToolResult({ content: [{ type: "text", text: "Scene result" }], structuredContent: widgetSnapshot }));
+    bridge.sendToolResult(query.has("truncatedResult")
+      ? { content: [{ type: "text", text: '{"content":[' }] }
+      : { content: [{ type: "text", text: "Scene result" }], structuredContent: widgetSnapshot }));
 };
 await bridge.connect(new PostMessageTransport(frame.contentWindow!, frame.contentWindow!));
 frame.src = "/widget";
