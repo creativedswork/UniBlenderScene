@@ -188,6 +188,14 @@ See [preview setup](docs/operations.md#threert-setup-and-limits) to enable Three
 
 ## Related research
 
+- GTA inspired the plugin's open-world workflow. The plugin builds a shared
+  terrain and road layout, then assembles independently reviewed subscenes
+  (holons) in Blender.
+  [GTA (Tao et al., 2026)](https://arxiv.org/abs/2611.23727)
+- Beyond Appearance inspired the use of light-source hypotheses and diagnostic
+  renders. The plugin compares neutral-light and scene-light renders and can
+  switch off selected lights to verify their effect on surfaces.
+  [Beyond Appearance (Luo et al., 2026)](https://arxiv.org/abs/2611.24565)
 - [BlenderAlchemy: Editing 3D Graphics with Vision-Language Models](https://arxiv.org/abs/2404.17672)
   (Huang et al., 2024) inspired the plugin's Leap and Tweak edits and its
   candidate search for materials and lighting.
