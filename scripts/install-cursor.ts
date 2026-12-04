@@ -43,7 +43,7 @@ export function parseJsonc(text: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-async function copyPluginTree(source: string, target: string) {
+export async function copyPluginTree(source: string, target: string) {
   await mkdir(target, { recursive: true });
   for (const entry of await readdir(source, { withFileTypes: true })) {
     if (

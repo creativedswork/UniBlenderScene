@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A Blender scene creation and review plugin for **Codex**, **Claude Code**, and **Cursor**.
+A Blender scene creation and review plugin for **Codex**, **Claude Code**, **Cursor**, and **TRAE**.
 
 Turn reference images or text into editable Blender scenes. Combine your agent
 harness with 3D APIs such as [Tripo](https://developers.tripo3d.ai/en/docs/introduction)
@@ -18,6 +18,7 @@ and interactive presentation with [Meshy's ThreeRT](https://github.com/meshy-dev
 | Codex | Install the plugin; review renders and open interactive previews in an MCP Apps host |
 | Claude Code | Load the plugin; inspect renders and access `.blend`/GLB files from the terminal |
 | Cursor | Install locally with `npm run install:cursor` (or load via Cursor CLI); review renders and open interactive previews in Chat |
+| TRAE | Install globally with `npm run install:trae`; load shared Skills and the managed MCP service in a scene workspace |
 | Other agent harnesses | Connect to the MCP service and load the scene workflow instructions; preview support depends on the host |
 
 ## Showcases
@@ -63,7 +64,7 @@ The three rainy circuit renders use the same low-angle camera. The headlights il
 
 Shared Skills guide planning and visual review, a dedicated Blender service
 builds and renders the scene, and the viewer supports interactive inspection.
-Codex, Claude Code, and Cursor use the same scene workflow.
+Codex, Claude Code, Cursor, and TRAE use the same scene workflow.
 
 Standalone objects use an applicable, separately configured 3D asset provider;
 connect Tripo, Meshy or another provider through your agent harness's tools or
@@ -93,22 +94,42 @@ release ZIP (or after running `npm ci && npm run build` in a source checkout):
   auto-manages the local service and renders inline MCP Apps 3D previews in Chat.
   For Cursor CLI, run `agent --plugin-dir /absolute/path/to/UniBlenderScene`.
   See [Cursor setup](docs/operations.md#cursor).
+- **TRAE:** run `npm run install:trae` from the plugin root, then open a
+  separate scene workspace in TRAE and start a new chat.
+  Select UniBlenderScene and verify the scene Skills and MCP tools.
+  See [TRAE setup](docs/operations.md#trae).
 
 ## Scene workflow
 
+If your client supports video attachments, attach an MP4, MOV, WebM or MKV
+video up to 200 MB. You can also give the agent an approved local path. The
+agent inspects sampled frames, chooses a primary view and useful alternate
+angles, then uses them as references for one scene. Video input requires
+`ffmpeg` and `ffprobe` on the service host's PATH.
+
 The [scene Skill](skills/blender-scene/SKILL.md) guides a staged process:
 
-1. **Plan:** identify the main objects, spatial relationships and visual goals.
-2. **Build:** establish the full scene, then refine geometry and composition.
+1. **Plan:** identify the zones, spatial relationships and visual goals that
+   define the scene. Reference images guide layout and appearance. Request a
+   camera match when framing is part of the goal.
+2. **Build:** check the shared layout in gray from above and at ground level,
+   then refine geometry. For large worlds, recheck the full layout after
+   assembling the regions.
 3. **Confirm:** review the neutral gray scene from multiple views—including
    frozen reference landmark and silhouette edge checks when reconstructing from
    images—and approve composition before materials and lighting begin.
 4. **Refine:** use Leap for structural changes and Tweak for existing parameters.
+   After composition approval, establish basic materials and semantic regions,
+   establish basic lighting, then refine materials and lighting together.
+   Inspect neutral material diagnostics and intended scene lighting, and check
+   global goals before local details. See the
+   [appearance workflow](skills/blender-scene/references/appearance-workflow.md).
    Compare material or lighting candidates against the same baseline when several
    directions are plausible, then render and review the selected edit.
    For reference-based scenes, compare every iteration with the original reference
    for that camera, including changes limited to the interactive preview.
-   When a staged review does not pass, the workflow pauses and lists the unmet
+   Failed reviews continue within the phase budget while improving. On budget
+   exhaustion or two non-improving rounds, the workflow pauses and lists unmet
    checks and visual differences so you can choose whether to continue revising
    the current phase or accept the listed differences and advance.
 5. **Deliver:** export the best reviewed checkpoint as a render, `.blend` and GLB.
@@ -167,6 +188,12 @@ See [preview setup](docs/operations.md#threert-setup-and-limits) to enable Three
 
 ## Related research
 
+- [GTA: Generative Tower of Agents for Scalable Holonic Scene Generation](https://arxiv.org/abs/2611.23727)
+  (Tao et al., 2026) inspired the plugin's open-world workflow, which assembles
+  independently reviewed subscenes (holons) on shared terrain and roads.
+- [Beyond Appearance: Evidence-Guided Programmatic 3D Scene Reconstruction with Agentic Lighting Reasoning](https://arxiv.org/abs/2611.24565)
+  (Luo et al., 2026) inspired the plugin's use of light-source hypotheses and
+  diagnostic renders under neutral light, scene lighting, or with selected lights off.
 - [BlenderAlchemy: Editing 3D Graphics with Vision-Language Models](https://arxiv.org/abs/2404.17672)
   (Huang et al., 2024) inspired the plugin's Leap and Tweak edits and its
   candidate search for materials and lighting.
@@ -181,7 +208,7 @@ See [preview setup](docs/operations.md#threert-setup-and-limits) to enable Three
 ## Documentation
 
 - [Quick-start guide](docs/quick-start.md): local dependency checks and
-  host setup for Codex, Claude Code, and Cursor.
+  host setup for Codex, Claude Code, Cursor, and TRAE.
 - [Service setup and deployment](docs/operations.md): local runtime, plugin
   source, remote connection, configuration, and packaging.
 - [Scene Skill](skills/blender-scene/SKILL.md): scene workflow and tool use.

@@ -1,7 +1,7 @@
 {
   "name": "uni-blender-scene",
-  "version": "0.4.5",
-  "description": "Blender scene creation and review for Codex, Claude Code, and other agent harnesses, powered by shared Skills and MCP.",
+  "version": "0.10.1",
+  "description": "Blender scene creation and review for Codex, Claude Code, Cursor, TRAE, and other agent harnesses, powered by shared Skills and MCP.",
   "private": true,
   "type": "module",
   "engines": {
@@ -18,6 +18,7 @@
     "check:scenario-skills": "node scripts/check-scenario-skills.mjs",
     "configure": "tsx scripts/configure.ts",
     "install:cursor": "node --import tsx scripts/install-cursor.ts",
+    "install:trae": "node --import tsx scripts/install-trae.ts",
     "pack:plugin": "tsx scripts/package.ts"
   },
   "dependencies": {

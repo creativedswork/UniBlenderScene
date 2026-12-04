@@ -15,7 +15,10 @@ const claude = JSON.parse(await readFile("harnesses/claude-code/mcp.json", "utf8
 claude.mcpServers["uni-blender-scene"].url = `${url.origin}/mcp`;
 const cursor = JSON.parse(await readFile("harnesses/cursor/mcp.json", "utf8"));
 cursor.mcpServers["uni-blender-scene"] = { url: `${url.origin}/mcp` };
+const trae = JSON.parse(await readFile("harnesses/trae/mcp.json", "utf8"));
+trae.mcpServers["uni-blender-scene"] = { url: `${url.origin}/mcp` };
 await writeFile("mcp.json", `${JSON.stringify(manifest, null, 2)}\n`);
 await writeFile("harnesses/claude-code/mcp.json", `${JSON.stringify(claude, null, 2)}\n`);
 await writeFile("harnesses/cursor/mcp.json", `${JSON.stringify(cursor, null, 2)}\n`);
-console.log(`Configured Codex, Claude Code, and Cursor at ${url.origin}/mcp; set PUBLIC_BASE_URL to the same origin.`);
+await writeFile("harnesses/trae/mcp.json", `${JSON.stringify(trae, null, 2)}\n`);
+console.log(`Configured Codex, Claude Code, Cursor, and TRAE at ${url.origin}/mcp; set PUBLIC_BASE_URL to the same origin.`);

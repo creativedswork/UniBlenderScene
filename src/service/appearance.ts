@@ -1,5 +1,7 @@
 import { z } from "zod";
-import { renderCode } from "./blender.js";
+import { PNG } from "pngjs";
+import { referenceRendersCode, renderCode } from "./blender.js";
+import type { ImageBox, REFERENCE_ASSETS } from "./store.js";
 
 const name = z.string().min(1).max(256);
 const value = z.union([z.number(), z.array(z.number()).min(2).max(4)]);
@@ -21,6 +23,45 @@ export const appearanceCandidateSchema = z.discriminatedUnion("mode", [
 ]);
 export type AppearanceCandidate = z.infer<typeof appearanceCandidateSchema>;
 type Tweak = z.infer<typeof tweakSchema>;
+
+export type AppearanceTarget = {
+  id: string;
+  criterionId: string;
+  reference: typeof REFERENCE_ASSETS[number];
+  targetBox: ImageBox;
+  protectedBox: ImageBox;
+  geometryNodeIds?: string[];
+};
+
+export type LightingHypothesis = {
+  id: string;
+  targetIds: string[];
+  visibility: "visible" | "inferred";
+  evidence: string;
+};
+
+export type AppearanceDiagnostic =
+  | { kind: "lights_off"; lightId: string; objectNames: string[] }
+  | { kind: "compositor_off" };
+
+export type AppearanceFinding = {
+  targetId: string;
+  evidenceId: string;
+  targetPassed: boolean;
+  protectedPassed: boolean;
+  lightingAssessment?: { lightId: string; status: "supported" | "uncertain" | "rejected"; observation: string };
+};
+
+type RegionValues = { p50: number; p90: number };
+
+export type AppearanceEvidence = {
+  id: string;
+  targetId: string;
+  file: string;
+  diagnostic?: AppearanceDiagnostic;
+  columns: { label: string; target: RegionValues; protected: RegionValues }[];
+  inspected?: boolean;
+};
 
 export function tweakCode(tweaks: Tweak[]): string {
   return `
@@ -86,4 +127,77 @@ _r.resolution_percentage = 100
 bpy.context.scene.cycles.samples = min(bpy.context.scene.cycles.samples, 8)
 ${renderCode(path)}
 `;
+}
+
+export function appearanceDiagnosticCode(
+  baseline: string,
+  variant: string,
+  diagnostic: AppearanceDiagnostic,
+  camera?: { cameraName: string; image: string },
+): string {
+  const paired = (output: string) => camera ? referenceRendersCode([{ ...camera, output }]) : undefined;
+  const toggle = diagnostic.kind === "lights_off" ? `
+_lights = [_scene.objects.get(name) for name in ${JSON.stringify(diagnostic.objectNames)}]
+if any(obj is None or obj.type != 'LIGHT' or obj.hide_render for obj in _lights):
+    raise ValueError("Diagnostic requires visible Blender light objects in the selected scene.")
+` : "";
+  const change = diagnostic.kind === "lights_off" ? `
+for _light in _lights:
+    _light.hide_render = True
+` : "_scene.render.use_compositing = False";
+  return `
+_scene = bpy.context.scene
+${toggle}
+${paired(baseline) ?? appearancePreviewCode(baseline)}
+${change}
+${paired(variant) ?? renderCode(variant)}
+`;
+}
+
+export function buildAppearanceEvidence(
+  sources: { label: string; image: PNG }[],
+  target: AppearanceTarget,
+): { png: Buffer; columns: AppearanceEvidence["columns"] } {
+  const tile = 300, height = 180, gap = 8;
+  const output = new PNG({ width: sources.length * (tile + gap) + gap, height: 2 * height + 3 * gap });
+  const background = [0x13, 0x1a, 0x25] as const;
+  for (let index = 0; index < output.data.length; index += 4) {
+    output.data.writeUInt32BE(0x131a25ff, index);
+  }
+  const boxes = [target.targetBox, target.protectedBox] as const;
+  const columns = sources.map(({ label, image }, column) => {
+    const values = boxes.map(([left, top, right, bottom], row) => {
+      const ratio = (right - left) * image.width / ((bottom - top) * image.height);
+      const width = Math.max(1, Math.min(tile, Math.round(height * ratio)));
+      const rows = Math.max(1, Math.min(height, Math.round(tile / ratio)));
+      const xOffset = gap + column * (tile + gap) + Math.floor((tile - width) / 2);
+      const yOffset = gap + row * (height + gap) + Math.floor((height - rows) / 2);
+      const histogram = new Uint32Array(256);
+      for (let y = 0; y < rows; y++) {
+        const sourceY = Math.min(image.height - 1, Math.floor((top + (bottom - top) * (y + 0.5) / rows) * image.height));
+        for (let x = 0; x < width; x++) {
+          const sourceX = Math.min(image.width - 1, Math.floor((left + (right - left) * (x + 0.5) / width) * image.width));
+          const index = (sourceY * image.width + sourceX) * 4;
+          const out = ((y + yOffset) * output.width + x + xOffset) * 4;
+          const alpha = image.data[index + 3]! / 255;
+          for (let channel = 0; channel < 3; channel++) {
+            output.data[out + channel] = Math.round(image.data[index + channel]! * alpha + background[channel]! * (1 - alpha));
+          }
+          const luma = Math.round(0.2126 * output.data[out]! + 0.7152 * output.data[out + 1]! + 0.0722 * output.data[out + 2]!);
+          histogram[luma] = histogram[luma]! + 1;
+        }
+      }
+      function percentile(fraction: number): number {
+        let seen = 0;
+        for (let i = 0; i < histogram.length; i++) {
+          seen += histogram[i]!;
+          if (seen >= width * rows * fraction) return i;
+        }
+        return 255;
+      }
+      return { p50: percentile(0.5), p90: percentile(0.9) };
+    });
+    return { label, target: values[0]!, protected: values[1]! };
+  });
+  return { png: PNG.sync.write(output), columns };
 }

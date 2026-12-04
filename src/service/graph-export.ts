@@ -8,7 +8,7 @@ import type { SceneRelation } from "./relations.js";
 type GltfNode = { name?: string; mesh?: number; camera?: number; children?: number[];
   extras?: { scene_node_id?: string } };
 
-export function readGlbNodes(path: string): GltfNode[] {
+export function readGlbSummary(path: string): { nodes: GltfNode[]; meshCount: number } {
   const file = openSync(path, "r");
   try {
     const header = Buffer.alloc(20), size = fstatSync(file).size;
@@ -17,9 +17,13 @@ export function readGlbNodes(path: string): GltfNode[] {
       header.readUInt32LE(12) > size - header.length) throw new Error("Exported GLB has an invalid JSON header.");
     const data = Buffer.alloc(header.readUInt32LE(12));
     if (readSync(file, data, 0, data.length, header.length) !== data.length) throw new Error("Exported GLB has incomplete JSON.");
-    const json = JSON.parse(data.toString("utf8")) as { nodes?: GltfNode[] };
-    return json.nodes ?? [];
+    const json = JSON.parse(data.toString("utf8")) as { nodes?: GltfNode[]; meshes?: unknown[] };
+    return { nodes: json.nodes ?? [], meshCount: json.meshes?.length ?? 0 };
   } finally { closeSync(file); }
+}
+
+export function readGlbNodes(path: string): GltfNode[] {
+  return readGlbSummary(path).nodes;
 }
 
 function glbChecksum(path: string) {
@@ -38,9 +42,23 @@ function glbChecksum(path: string) {
 export function writeGraphExport(directory: string, iteration: number, graph: SceneNode[], outcome: string, gaps: string[],
   source: { blend: string; render: string; kind: string; purpose: string; phase: string | null;
     revisionId?: string; contentIteration?: number } = { blend: "best.blend", render: "best.png", kind: "best", purpose: "delivery", phase: null },
-  sceneDirectory = resolve(directory, "../.."), relations: SceneRelation[] = []) {
+  sceneDirectory = resolve(directory, "../.."), relations: SceneRelation[] = [],
+  holons: { holonId: string; nodeId: string }[] = [],
+  requireCompleteGraph = false) {
   const glb = join(directory, "final.glb");
   const nodes = readGlbNodes(glb);
+  const profilePath = join(directory, "render-profile.json");
+  const profile = JSON.parse(readFileSync(profilePath, "utf8")) as Record<string, unknown>;
+  const effects = profile.effects as ExportEffects | undefined;
+  const vfx = profile.vfx as { volumes?: { name?: string }[]; precipitation?: { name?: string }[] } | undefined;
+  const structuralVolumes = Array.isArray(profile.volumeObjects) ? (profile.volumeObjects as string[]) : [];
+  const exportedEffectObjects = new Set<string>([
+    ...(effects?.fog ?? []).map((item) => item.name),
+    ...(effects?.shafts ?? []).flatMap((item) => [item.object, item.name].filter((v): v is string => Boolean(v))),
+    ...(vfx?.volumes ?? []).map((item) => item.name).filter((v): v is string => Boolean(v)),
+    ...(vfx?.precipitation ?? []).map((item) => item.name).filter((v): v is string => Boolean(v)),
+    ...structuralVolumes,
+  ]);
   const index = new Map<string, number[]>();
   const walk = (nodeIndex: number, inherited?: string) => {
     const node = nodes[nodeIndex];
@@ -52,21 +70,50 @@ export function writeGraphExport(directory: string, iteration: number, graph: Sc
   const childIndices = new Set(nodes.flatMap((node) => node.children ?? []));
   nodes.forEach((_, nodeIndex) => { if (!childIndices.has(nodeIndex)) walk(nodeIndex); });
   const known = new Set(graph.map((node) => node.id));
-  if (graph.length) for (const id of index.keys()) if (!known.has(id)) throw new Error(`GLB mesh refers to unknown Scene Graph ID: ${id}`);
+  const holonToNode = new Map(holons.map((h) => [h.holonId, h.nodeId]));
+  if (graph.length) {
+    for (const [id, meshIndices] of [...index.entries()]) {
+      if (known.has(id)) continue;
+      if (id.includes("::")) {
+        const prefix = id.split("::", 1)[0]!;
+        const fallbackGroup = holonToNode.get(prefix) ??
+          (graph.some((node) => node.id === prefix && node.kind === "group") ? prefix : undefined);
+        if (fallbackGroup && known.has(fallbackGroup)) {
+          index.set(fallbackGroup, [...(index.get(fallbackGroup) ?? []), ...meshIndices]);
+          index.delete(id);
+          continue;
+        }
+      }
+      throw new Error(`GLB mesh refers to unknown Scene Graph ID: ${id}`);
+    }
+  }
   const output = graph.map((node) => {
     const meshIndices = index.get(node.id) ?? [];
-    if (node.kind !== "group" && node.status === "built" && !meshIndices.length) throw new Error(`Built Scene Graph node has no GLB mesh: ${node.id}`);
-    return { ...node, status: meshIndices.length ? "renderable" : node.status ?? "planned", gltfNodeIndices: meshIndices };
+    if (meshIndices.length) return { ...node, status: "renderable", gltfNodeIndices: meshIndices };
+    const isEffectNode = node.status === "effect_only" || node.sceneRole === "volume_effect";
+    if (node.kind !== "group" && isEffectNode) {
+      const matchedEffect = node.blenderObjectNames.some((name) => exportedEffectObjects.has(name));
+      if (matchedEffect) return { ...node, status: "effect_only", gltfNodeIndices: [] };
+      if (node.status === "effect_only" || node.status === "built") {
+        throw new Error(`Effect-only Scene Graph node has no exported volume effect: ${node.id}`);
+      }
+    }
+    if (node.kind !== "group" && node.status === "built") throw new Error(`Built Scene Graph node has no GLB mesh: ${node.id}`);
+    if (requireCompleteGraph && node.kind !== "group" && node.status !== "hidden" && node.status !== "unsupported") {
+      throw new Error(`Unbuilt Scene Graph node has no GLB mesh: ${node.id}`);
+    }
+    return { ...node, status: node.status ?? "planned", gltfNodeIndices: meshIndices };
   });
   const hasDescendantMesh = (id: string): boolean => output.some((node) =>
     node.parentId === id && (node.gltfNodeIndices.length > 0 || hasDescendantMesh(node.id)));
+  const hasDescendantEffect = (id: string): boolean => output.some((node) =>
+    node.parentId === id && (node.status === "effect_only" || hasDescendantEffect(node.id)));
   for (const node of output) if (node.kind === "group") {
-    if (hasDescendantMesh(node.id)) node.status = "renderable";
+    if (node.gltfNodeIndices.length > 0 || hasDescendantMesh(node.id)) node.status = "renderable";
+    else if (hasDescendantEffect(node.id)) node.status = "effect_only";
     else if (node.status === "built") throw new Error(`Built Scene Graph group has no GLB mesh descendants: ${node.id}`);
   }
   const { glbSha256, glbBytes } = glbChecksum(glb);
-  const profilePath = join(directory, "render-profile.json");
-  const profile = JSON.parse(readFileSync(profilePath, "utf8")) as Record<string, unknown>;
   const world = profile.world as { environmentUri?: string; backgroundEnvironmentUri?: string } | undefined;
   const panoramas = [world?.environmentUri === "environment.exr" ? "environment.exr" : null,
     world?.backgroundEnvironmentUri === "background.exr" ? "background.exr" : null].filter((name): name is string => name !== null);
@@ -74,7 +121,6 @@ export function writeGraphExport(directory: string, iteration: number, graph: Sc
     const file = openSync(join(directory, name), "r");
     closeSync(file);
   }
-  const effects = profile.effects as ExportEffects | undefined;
   const issues = effects?.issues ?? [];
   if (effects && glbBytes > maxViewerAssetBytes) issues.push({ object: "final.glb", effect: "interactive model",
     status: "missing", target: "threejs", reason: `The GLB exceeds the viewer's ${maxViewerAssetBytes / (1024 * 1024)} MiB asset limit.` });

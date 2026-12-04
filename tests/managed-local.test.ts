@@ -25,7 +25,7 @@ async function until(predicate: () => boolean | Promise<boolean>, detail: string
   assert.fail(detail);
 }
 
-test("Codex clients share one service, upgrades drain jobs, and idle services restart on demand", { timeout: 60000 }, async () => {
+test("Codex and TRAE clients share one service, upgrades drain jobs, and idle services restart on demand", { timeout: 60000 }, async () => {
   const cwd = resolve(".");
   const version: string = JSON.parse(await readFile("package.json", "utf8")).version;
   await mkdir(".canova/runs", { recursive: true });
@@ -38,11 +38,13 @@ test("Codex clients share one service, upgrades drain jobs, and idle services re
   let bridgePort = await freePort();
   while (bridgePort === port) bridgePort = await freePort();
   const clients: Client[] = [];
-  async function connect(source: string, idleMs: number) {
+  async function connect(source: string, idleMs: number, trae = false) {
     const client = new Client({ name: "managed-startup-test", version: "1.0.0" });
     clients.push(client);
     await client.connect(new StdioClientTransport({
-      command: process.execPath, args: ["--import", "tsx", join(source, "scripts/codex-mcp.ts")], cwd: source,
+      command: trae ? join(source, "scripts/trae-mcp.sh") : process.execPath,
+      args: trae ? [] : ["--import", "tsx", join(source, "scripts/codex-mcp.ts")],
+      cwd: trae ? root : source,
       env: {
         RUNS_ROOT: root, PORT: String(port), BLENDER_MCP_PORT: String(bridgePort),
         BLENDER_BIN: blender, UNIBLENDER_IDLE_MS: String(idleMs),
@@ -70,7 +72,7 @@ createServer(socket => socket.once("data", () => {
 })).listen(Number(process.argv.at(-1)), "127.0.0.1");
 `, { mode: 0o700 });
 
-    const [first, second] = await Promise.all([connect(previous, 10000), connect(previous, 10000)]);
+    const [first, second] = await Promise.all([connect(previous, 10000, true), connect(previous, 10000)]);
     assert.equal(first.getServerVersion()?.version, "0.0.1");
     const old = await readManaged();
     const oldPid = old.pid;
@@ -99,6 +101,9 @@ createServer(socket => socket.once("data", () => {
     assert.notEqual(newPid, oldPid);
     await until(() => !listeners(port).length && !listeners(bridgePort).length, "The service or bridge stayed up after going idle");
 
+    const viewer = await upgraded.readResource({ uri: "ui://uni-blender-scene/viewer.html" });
+    assert.equal(viewer.contents[0]?.mimeType, "text/html;profile=mcp-app");
+    assert.deepEqual(listeners(port), [], "Reading the installed viewer does not start the scene service");
     checkSceneTools((await upgraded.listTools()).tools);
     assert.notEqual((await readManaged()).pid, newPid);
   } catch (error) {

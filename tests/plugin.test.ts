@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import test from "node:test";
 import { installCursorPlugin, parseJsonc } from "../scripts/install-cursor.js";
+import { installTraePlugin } from "../scripts/install-trae.js";
 
 const json = async (path: string) => JSON.parse(await readFile(path, "utf8"));
 
@@ -16,13 +17,14 @@ function assertRelativePluginPath(value: unknown, field: string): string {
   return path.replace(/^\.\//, "");
 }
 
-test("Codex and Cursor launch the local package and configure switches all harnesses to HTTP", async () => {
+test("Codex, Cursor, and TRAE launch the local package and configure switches all harnesses to HTTP", async () => {
   const portable = await json("plugin.json");
   const claude = await json(".claude-plugin/plugin.json");
   const cursor = await json(".cursor-plugin/plugin.json");
+  const trae = await json(".trae-plugin/plugin.json");
   const pkg = await json("package.json");
   assert.equal(portable.name, "uni-blender-scene");
-  for (const manifest of [claude, cursor, pkg]) {
+  for (const manifest of [claude, cursor, trae, pkg]) {
     assert.equal(manifest.name, portable.name);
     assert.equal(manifest.version, portable.version);
   }
@@ -30,9 +32,13 @@ test("Codex and Cursor launch the local package and configure switches all harne
   assert.equal((await json(".claude-plugin/marketplace.json")).plugins[0].name, portable.name);
   assert.equal(claude.skills, undefined, "Claude discovers the shared root skills/ by convention");
   assert.equal(cursor.skills, undefined, "Cursor discovers the shared root skills/ by convention");
+  assert.equal(trae.skills, "./skills/");
+  assert.equal(trae.mcpServers, trae.mcp, "TRAE's local scanner and marketplace declaration must resolve the same MCP file");
+  assert.deepEqual(trae.environments, [{ command: "node", version: ">=22" }]);
 
   const claudeMcpPath = assertRelativePluginPath(claude.mcpServers, "claude.mcpServers");
   const cursorMcpPath = assertRelativePluginPath(cursor.mcpServers, "cursor.mcpServers");
+  const traeMcpPath = assertRelativePluginPath(trae.mcp, "trae.mcp");
   const cursorRulesPath = assertRelativePluginPath(cursor.rules, "cursor.rules");
   const cursorAgentsPath = assertRelativePluginPath(cursor.agents, "cursor.agents");
   assert.ok((await stat(cursorRulesPath)).isDirectory());
@@ -62,9 +68,13 @@ test("Codex and Cursor launch the local package and configure switches all harne
       (await json(join(root, "mcp.json"))).mcpServers[portable.name],
       (await json(join(root, claudeMcpPath))).mcpServers[portable.name],
       (await json(join(root, cursorMcpPath))).mcpServers[portable.name],
+      (await json(join(root, traeMcpPath))).mcpServers[portable.name],
     ];
     const before = await connections();
-    assert.deepEqual(before.map((server) => server.type), ["stdio", "http", "stdio"]);
+    assert.deepEqual(before.map((server) => server.type), ["stdio", "http", "stdio", undefined]);
+    assert.deepEqual(before[3], { command: "./scripts/trae-mcp.sh", args: [] });
+    assert.ok((await stat(assertRelativePluginPath(before[3].command, "trae.command"))).mode & 0o111);
+    assert.ok(!JSON.stringify(before[3]).includes("${"), "TRAE launch must not depend on another host's path variables");
     assert.equal(before[0].command, "./scripts/codex-mcp.sh");
     assert.equal(before[0].args.at(-1), "${PLUGIN_ROOT}/scripts/codex-mcp.ts");
     assert.equal(execFileSync(resolve(before[0].command), ["--version"], {
@@ -93,11 +103,68 @@ test("Codex and Cursor launch the local package and configure switches all harne
       { type: "streamable-http", url: "https://blender.example.test/mcp" },
       { type: "http", url: "https://blender.example.test/mcp" },
       { url: "https://blender.example.test/mcp" },
+      { url: "https://blender.example.test/mcp" },
     ]);
     const invalid = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), script, "http://remote.example.test"], { cwd: root });
     assert.notEqual(invalid.status, 0);
     assert.deepEqual(await connections(), after, "Invalid URLs must not alter any harness connection");
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("TRAE global installation uses the native registry layout, enables the plugin, and preserves settings", async () => {
+  const root = await mkdtemp(join(tmpdir(), "uni-blender-trae-install-"));
+  const source = join(root, "source");
+  const workspace = join(root, "scene workspace");
+  const traeHome = join(root, "trae-home");
+  try {
+    for (const directory of [".trae-plugin", "harnesses/trae", "dist", ".canova/runs", ".git", "skills/blender-scene", "scripts"]) {
+      await mkdir(join(source, directory), { recursive: true });
+    }
+    for (const file of [".trae-plugin/plugin.json", "harnesses/trae/mcp.json", "scripts/trae-mcp.sh", "scripts/codex-mcp.sh"]) {
+      await cp(file, join(source, file));
+    }
+    await writeFile(join(source, "dist/widget.html"), "<!doctype html><title>test</title>");
+    await writeFile(join(source, ".env"), "SECRET=1\n");
+    await writeFile(join(source, ".env.example"), "PORT=4312\n");
+    await writeFile(join(source, ".canova/runs/scene.json"), "{}");
+    await writeFile(join(source, "skills/blender-scene/SKILL.md"), "---\nname: blender-scene\n---\n");
+    await mkdir(join(workspace, ".trae"), { recursive: true });
+    await writeFile(join(workspace, ".trae/plugin-config.json"), '{"keep":"settings"}');
+    await mkdir(traeHome, { recursive: true });
+    await writeFile(join(traeHome, "plugin-config.json"), JSON.stringify({ plugins: { existing: { user_enabled: false } } }));
+
+    const installed = await installTraePlugin({ sourceRoot: source, workspace, traeHome });
+    const version = (await json(".trae-plugin/plugin.json")).version;
+    assert.equal(installed.pluginDir, join(traeHome, "plugins/trae-user-local/uni-blender-scene", version));
+    assert.equal(installed.pluginId, "trae-user-local:uni-blender-scene");
+    const config = await json(installed.configPath);
+    assert.deepEqual(config.plugins.existing, { user_enabled: false });
+    assert.deepEqual(config.plugins[installed.pluginId], { user_enabled: true, app_origin_enabled: true });
+    assert.deepEqual(await json(join(installed.pluginDir, ".trae-plugin/plugin.json")), await json(".trae-plugin/plugin.json"));
+    assert.deepEqual(await json(join(installed.pluginDir, "harnesses/trae/mcp.json")), await json("harnesses/trae/mcp.json"));
+    assert.equal(await readFile(join(workspace, ".trae/plugin-config.json"), "utf8"), '{"keep":"settings"}');
+    assert.ok((await stat(join(installed.pluginDir, "skills/blender-scene/SKILL.md"))).isFile());
+    assert.ok((await stat(join(installed.pluginDir, "scripts/trae-mcp.sh"))).mode & 0o111);
+    for (const file of [".git", ".canova", ".env"]) await assert.rejects(stat(join(installed.pluginDir, file)));
+    assert.ok((await stat(join(installed.pluginDir, ".env.example"))).isFile());
+    const mcpPath = join(installed.pluginDir, "harnesses/trae/mcp.json");
+    const mcp = await json(mcpPath);
+    mcp.mcpServers["uni-blender-scene"].env = { RUNS_ROOT: join(root, "saved-runs") };
+    await writeFile(mcpPath, JSON.stringify(mcp));
+    await writeFile(join(installed.pluginDir, "stale.txt"), "previous version");
+    await installTraePlugin({ sourceRoot: source, traeHome });
+    assert.deepEqual((await json(mcpPath)).mcpServers["uni-blender-scene"].env, { RUNS_ROOT: join(root, "saved-runs") });
+    assert.deepEqual(await json(join(source, "harnesses/trae/mcp.json")), await json("harnesses/trae/mcp.json"));
+    await assert.rejects(stat(join(installed.pluginDir, "stale.txt")));
+    for (const directory of [source, join(source, "scenes")]) {
+      await assert.rejects(installTraePlugin({ sourceRoot: source, workspace: directory, traeHome }), /outside the plugin checkout/);
+    }
+    await rm(join(source, "dist/widget.html"));
+    await assert.rejects(installTraePlugin({ sourceRoot: source, workspace, traeHome }), /Missing built viewer/);
+    assert.ok((await stat(join(installed.pluginDir, "dist/widget.html"))).isFile(), "Failed prerequisites leave the installed copy intact");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("shared root skills satisfy Cursor and Agent Skills frontmatter rules", async () => {

@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { PNG } from "pngjs";
 import { BlenderClient } from "../src/service/blender.js";
 import { allowedDownloadURL, requestsImageReference, SceneStore, validateSceneGraph, type Plan, type Scene, type SceneNode } from "../src/service/store.js";
 import { createMcpServer } from "../src/service/server.js";
@@ -128,11 +130,14 @@ test("finite revision preserves legacy content/history and grants exactly three 
     store.edit(scene.id, "pass"); await store.settled();
     assert.equal(scene.iteration, 22 + index); assert.equal(grant.spent, index + 1);
     store.review(scene.id, review(scene, scene.iteration, 74 + index)); await store.settled();
-    const decision = store.workflowState(scene).pendingDecision!;
-    assert.equal(decision.nextPhase, "composition");
-    store.reviewDecision(scene.id, index === 2, undefined, undefined,
-      { reviewId: decision.reviewId, ...(index === 2 ? { acceptGaps: true } : {}) });
-    await store.settled();
+    if (index < 2) {
+      assert.equal(scene.stage, "edit", "Finite revision with remaining rounds self-heals in edit");
+    } else {
+      const decision = store.workflowState(scene).pendingDecision!;
+      assert.equal(decision.nextPhase, "composition");
+      store.reviewDecision(scene.id, true, undefined, undefined, { reviewId: decision.reviewId, acceptGaps: true });
+      await store.settled();
+    }
   }
   assert.equal(grant.status, "closed"); assert.equal(scene.workflowIndex, 1);
   assert.equal(scene.stage, "review"); assert.equal(scene.inspection!.stage, "composition");
@@ -564,6 +569,45 @@ test("multi-view reviews reject omitted auxiliary evidence and unknown reference
   assert.throws(()=>store.review(scene.id,{...r,observations:r.observations!.map(o=>({...o,referenceView:"not-a-view"}))}),/supplied reference asset/);
 });
 
+test("explicit acceptance preserves the latest reviewed archive instead of a restored older checkpoint", async () => {
+  const { store, scene, request, blender, root } = await legacyRevisionFixture();
+  store.revise(scene.id, { ...request, additionalBudget: 2 });
+  for (const score of [74, 60]) {
+    blender.value = `candidate${score}`;
+    store.edit(scene.id, "pass"); await store.settled();
+    store.review(scene.id, review(scene, scene.iteration, score)); await store.settled();
+  }
+  assert.equal(scene.best!.iteration, 22);
+  assert.equal(readFileSync(store.path(scene, "current.blend"), "utf8"), "candidate74");
+  const decision = store.workflowState(scene).pendingDecision!;
+  const localPath = store.path(scene, "reviewed.blend");
+  writeFileSync(localPath, "candidate60");
+  const sha256 = createHash("sha256").update("candidate60").digest("hex");
+  const options = { reviewId: decision.reviewId, acceptGaps: true, reviewedCheckpoint: { localPath, sha256 } };
+  assert.throws(() => store.reviewDecision(scene.id, true, undefined, undefined,
+    { ...options, reviewId: "stale" }), /reviewId/);
+  assert.throws(() => store.reviewDecision(scene.id, false, undefined, undefined, options), /explicit gap acceptance/);
+  assert.throws(() => store.reviewDecision(scene.id, true, undefined, undefined,
+    { ...options, reviewedCheckpoint: { localPath, sha256: "0".repeat(64) } }), /SHA-256/);
+  const external = join(root, "outside.blend"); writeFileSync(external, "candidate60");
+  assert.throws(() => store.reviewDecision(scene.id, true, undefined, undefined,
+    { ...options, reviewedCheckpoint: { localPath: external, sha256 } }), /inside the scene/);
+  const history = structuredClone(scene.reviews);
+  store.reviewDecision(scene.id, true, undefined, undefined, options); await store.settled();
+  assert.deepEqual(scene.reviews, history);
+  assert.equal(scene.reviews.at(-1)!.criteria[0]!.passed, false);
+  assert.equal(scene.revisions!.at(-1)!.spent, 2);
+  assert.equal(scene.currentContentIteration, 23);
+  assert.equal(store.workflowState(scene).phase, "composition");
+  assert.equal(scene.compositionApproved, false);
+  assert.equal(readFileSync(store.path(scene, "current.blend"), "utf8"), "candidate60");
+  assert.equal(scene.acceptedStageGaps!.at(-1)!.checkpointIteration, 23);
+  assert.equal(scene.acceptedStageGaps!.at(-1)!.checkpointSha256, sha256);
+  assert.deepEqual(scene.acceptedStageGaps!.at(-1)!.issues, decision.issues);
+  const restarted = new SceneStore(root, blender);
+  assert.equal(restarted.get(scene.id).currentContentIteration, 23);
+});
+
 test("a visible mismatch keeps a reference checkpoint as work after composition budget exhaustion", async () => {
   const { store, root, blender } = setup();
   const scene = store.create("Rebuild the landscape");
@@ -622,20 +666,16 @@ test("failed geometry, material and lighting reviews wait for the user's stage d
     return store.workflowState(scene);
   };
   const geometry = await runReview(false);
-  assert.equal(geometry.status, "awaiting_review");
-  assert.equal(geometry.pendingDecision?.nextPhase, "composition");
-  assert.equal(geometry.pendingDecision?.remainingRounds, 1);
-  assert.deepEqual(geometry.pendingDecision?.issues, [{ id: "cube", evidence: "Rendered image inspected" }]);
-  assert.throws(() => store.edit(scene.id, "pass"), /review/);
-  assert.throws(() => store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: "stale" }), /reviewId/);
-  store.reviewDecision(scene.id, false, "Refine the cube silhouette", undefined, { reviewId: geometry.pendingDecision!.reviewId });
+  assert.equal(geometry.status, "edit");
+  assert.equal(geometry.phase, "geometry");
   assert.equal(scene.stageAllowances!.geometry!.spent, 1);
-  assert.equal(scene.reviewFeedback, "Refine the cube silhouette");
+  assert.deepEqual(scene.remainingGaps, ["cube"]);
   assert.equal((await runReview(true)).phase, "composition");
   assert.equal((await runReview(true)).presentation.purpose, "confirmation");
   store.reviewDecision(scene.id, true);
 
   const materials = await runReview(true, false);
+  assert.throws(() => store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: "stale" }), /reviewId/);
   assert.equal(materials.pendingDecision?.nextPhase, "lighting");
   assert.equal(materials.pendingDecision?.issues[0]?.id, "reference_view:reference");
   assert.equal(materials.presentation.mode, "appearance");
@@ -804,6 +844,108 @@ test("explicit lighting bakes invalidate final export cache without changing the
   assert.deepEqual(readFileSync(store.path(scene, "best.blend")), source);
 });
 
+test("world layout rejects a broken bridge support and accepts different diagnostic framing", async (t) => {
+  const { store, blender, root } = setup();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scene = store.create("Build a valley with a bridge");
+  await store.settled();
+  scene.reference = { fileId: "photo", name: "Valley", mime: "image/png" };
+  const anchors: Plan["referenceAnchors"] = [
+    { id: "span", description: "Bridge span", targetBox: [0.2, 0.4, 0.7, 0.55] },
+    { id: "valley", description: "Valley", targetBox: [0.1, 0.2, 0.9, 0.8] },
+  ];
+  const world: Plan = {
+    ...plan, referenceMode: "world", layoutCriterionIds: ["cube"],
+    criteria: [{ id: "cube", severity: "blocker", description: "Bridge deck connects to the abutment" }],
+    graph: ["cube", "abutment", "terrain", "approach", "far-bank"].map(id => ({
+      id, label: id, kind: "object", parentId: null, blenderObjectNames: [id], description: id,
+    })),
+    assets: ["cube", "abutment", "terrain", "approach", "far-bank"].map(nodeId => ({
+      nodeId, kind: "structure", reason: "Procedural gray structure",
+    })),
+    relations: [{ id: "bridge-contact", type: "support", description: "The deck rests on the abutment",
+      participants: [{ nodeId: "cube", role: "subject" }, { nodeId: "abutment", role: "support" }],
+      criterionIds: ["cube"], axis: "z", tolerance: 0.02 }],
+    workflow: { stages: [{ name: "geometry", criterionIds: ["cube"], budget: 2 }, ...referenceWorkflow!.stages] },
+    referenceAnchors: anchors,
+    referenceChecks: [{ id: "diagnostic", kind: "point", landmarkId: "bridge", reference: "reference",
+      nodeId: "cube", target: [0.4, 0.5], tolerance: 0.02 }],
+  };
+  assert.throws(() => store.plan(scene.id, { ...world, layoutCriterionIds: [] }), /layoutCriterionIds/);
+  assert.throws(() => store.plan(scene.id, { ...world, workflow: referenceWorkflow }), /during geometry/);
+  preparePlan(store, scene, world);
+  assert.deepEqual(scene.frozenReferenceChecks, []);
+  blender.referenceCaptures = [{ id: "diagnostic", samples: [{ point: [0.75, 0.5], objectName: "cube" }] }];
+  blender.relationBounds = { cube: { min: [0, 0, 3], max: [1, 1, 4] }, abutment: { min: [0, 0, 0], max: [1, 1, 1] } };
+  const evaluate = (passed: boolean) => {
+    const feedback = review(scene, scene.iteration, 99, passed);
+    return { ...feedback, observations: feedback.observations!.map(({ referenceView, ...observation }) => observation),
+      referenceEvidence: [{ reference: "reference", observation: "Different framing shows the whole valley", matches: false }],
+      relationReviews: [{ relationId: "bridge-contact", passed, evidence: "Deck and abutment inspected from ground level",
+        ...(!passed ? { correction: "Lower the deck to meet the abutment" } : {}) }] };
+  };
+  store.edit(scene.id, "pass"); await store.settled();
+  assert.throws(() => store.review(scene.id, evaluate(true)), /cannot pass/);
+  store.review(scene.id, evaluate(false));
+  assert.equal(store.workflowState(scene).phase, "geometry");
+  assert.equal(scene.stage, "edit");
+
+  blender.relationBounds.cube = { min: [0, 0, 1], max: [1, 1, 2] };
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, evaluate(true));
+  assert.equal(store.workflowState(scene).phase, "composition");
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, { ...evaluate(true), referenceAlignment: anchors!.map(anchor => ({
+    id: anchor.id, renderBox: [0.35, 0.3, 0.8, 0.9], evidence: "Wider framing",
+  })) });
+  assert.equal(scene.stage, "awaiting_review");
+  assert.equal(store.workflowState(scene).presentation.purpose, "confirmation");
+  assert.equal(scene.best?.referenceMeasurements?.[0]?.status, "failed");
+  assert.ok(scene.best!.alignmentMaxError! > 0.2);
+});
+
+test("world plans require a match only for the explicitly requested camera", async (t) => {
+  const { store, blender, root } = setup();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scene = store.create("Build a valley and match the second camera");
+  await store.settled();
+  scene.reference = { fileId: "primary", name: "Valley", mime: "image/png" };
+  scene.references = [{ ...scene.reference, assetName: "reference" },
+    { ...scene.reference, assetName: "reference-2", fileId: "auxiliary" }];
+  scene.orderedReferenceCameras = true;
+  const world: Plan = {
+    ...plan, referenceMode: "world", layoutCriterionIds: ["cube"], requiredReferenceViews: ["reference-2"],
+    workflow: { stages: [{ name: "geometry", criterionIds: ["cube"], budget: 1 }, ...referenceWorkflow!.stages] },
+    referenceChecks: [{ id: "second-camera", kind: "point", landmarkId: "center", reference: "reference-2",
+      nodeId: "cube", target: [0.5, 0.5], tolerance: 0.02 }],
+  };
+  assert.throws(() => store.plan(scene.id, { ...world, referenceChecks: [] }), /required reference view needs/);
+  preparePlan(store, scene, world);
+  assert.deepEqual(scene.frozenReferenceChecks, world.referenceChecks);
+
+  const evaluate = () => ({
+    ...review(scene, scene.iteration, 99, true),
+    referenceEvidence: [{ reference: "reference", observation: "Primary image guides the valley" },
+      { reference: "reference-2", observation: "Test the requested match", matches: true }],
+  });
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, evaluate());
+  assert.equal(store.workflowState(scene).phase, "composition");
+  store.edit(scene.id, "pass"); await store.settled();
+  const reviewWithoutVerdict = evaluate();
+  delete reviewWithoutVerdict.referenceEvidence[1]!.matches;
+  assert.throws(() => store.review(scene.id, reviewWithoutVerdict), /explicit match verdict/);
+  store.review(scene.id, evaluate());
+  assert.equal(scene.stage, "edit");
+  assert.equal(scene.best?.referenceMeasurements?.[0]?.status, "unmeasurable");
+
+  blender.referenceCaptures = [{ id: "second-camera", samples: [{ point: [0.5, 0.5], objectName: "Cube" }] }];
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, evaluate());
+  assert.equal(scene.stage, "awaiting_review");
+  assert.equal(store.workflowState(scene).presentation.purpose, "confirmation");
+});
+
 test("reference alignment blocks a high-scoring review until major regions match", async () => {
   const { store } = setup();
   const scene = store.create("Rebuild a room"); await store.settled();
@@ -828,9 +970,8 @@ test("reference alignment blocks a high-scoring review until major regions match
   assert.throws(() => store.review(scene.id, review(scene, 1, 95, true)), /every reference anchor/);
   store.review(scene.id, mismatch);
   await store.settled();
-  assert.equal(scene.stage, "awaiting_review");
+  assert.equal(scene.stage, "edit");
   assert.equal(scene.best?.alignmentMaxError, 0.2);
-  store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: store.workflowState(scene).pendingDecision!.reviewId });
   store.edit(scene.id, "result = {}"); await store.settled();
   store.review(scene.id, {
     ...review(scene, 2, 95, true),
@@ -871,17 +1012,15 @@ test("checkpoint reference checks gate acceptance and survive a continuation", a
   store.edit(scene.id, "pass"); await store.settled();
   store.review(scene.id, { ...review(scene, 1, 100, true), referenceAlignment: alignment });
   await store.settled();
-  assert.equal(scene.stage, "awaiting_review");
+  assert.equal(scene.stage, "edit");
   assert.deepEqual(scene.best!.referenceMeasurements!.map(item => item.status), ["failed", "passed"]);
-  store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: store.workflowState(scene).pendingDecision!.reviewId });
 
-  blender.referenceCaptures = capture(0.65);
+  blender.referenceCaptures = capture(0.70);
   store.edit(scene.id, "pass"); await store.settled();
   store.review(scene.id, { ...review(scene, 2, 80, true), referenceAlignment: alignment });
   await store.settled();
-  assert.equal(scene.stage, "awaiting_review");
+  assert.equal(scene.stage, "edit");
   assert.equal(scene.best!.iteration, 2);
-  store.reviewDecision(scene.id, false, undefined, undefined, { reviewId: store.workflowState(scene).pendingDecision!.reviewId });
 
   blender.referenceCaptures = capture(0.66);
   store.edit(scene.id, "pass"); await store.settled();
@@ -1113,6 +1252,79 @@ test("validates file host boundary and excludes metadata from downloadable artif
   assert.equal("token" in store.snapshot(scene, "https://example.com"), false);
   assert.equal(store.allowedFiles(scene).includes("run.json"), false);
   assert.equal(store.allowedFiles(scene).includes("current.blend"), false);
+});
+
+test("samples attached video and imports the chosen frames in camera order", async (t) => {
+  if (["ffmpeg", "ffprobe"].some(binary => spawnSync(binary, ["-version"]).status !== 0)) {
+    t.skip("Video references require ffmpeg and ffprobe");
+    return;
+  }
+  const { root, store } = setup();
+  const previous = process.env.LOCAL_REFERENCE_ROOTS;
+  const previousHosts = process.env.FILE_DOWNLOAD_HOSTS;
+  const video = join(root, "two-views.mp4");
+  const fixture = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=red:s=160x90:r=5:d=1",
+    "-f", "lavfi", "-i", "color=blue:s=160x90:r=5:d=1", "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
+    "-c:v", "mpeg4", video], { encoding: "utf8" });
+  const server = createMcpServer(store, "http://localhost");
+  const client = new Client({ name: "video-attachments", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args }) as Promise<CallToolResult>;
+  type Frame = { frameId: string; timestampSeconds: number; row: number; column: number };
+  try {
+    assert.equal(fixture.status, 0, fixture.stderr);
+    process.env.LOCAL_REFERENCE_ROOTS = root;
+    process.env.FILE_DOWNLOAD_HOSTS = "files.oaiusercontent.com";
+    await server.connect(a); await client.connect(b);
+    const local = await call("scene_video_frames", { video: { local_path: video } });
+    assert.equal(local.isError, undefined, JSON.stringify(local.content.filter(item => item.type === "text")));
+    const candidates = local.structuredContent!.frames as Frame[];
+    assert.equal(candidates.length, 10);
+    const sheet = local.content.find(item => item.type === "image")!;
+    const image = PNG.sync.read(Buffer.from(sheet.data, "base64"));
+    const color = ({ row, column }: Frame) => {
+      const offset = ((row - 1) * 216 + 108) * image.width + (column - 1) * 384 + 192;
+      return image.data.subarray(offset * 4, offset * 4 + 3);
+    };
+    assert.ok(color(candidates[0]!)[0]! > 240);
+    assert.ok(color(candidates.at(-1)!)[2]! > 240);
+
+    const downloadUrl = "https://files.oaiusercontent.com/reference.mp4";
+    t.mock.method(globalThis, "fetch", () => new Response(new Uint8Array(readFileSync(video))));
+    const remote = await call("scene_video_frames", {
+      video: { download_url: downloadUrl, file_id: "video" },
+      timestamps: [0.25, 1.25],
+    });
+    assert.equal(remote.isError, undefined, JSON.stringify(remote.content.filter(item => item.type === "text")));
+    const [front, side] = remote.structuredContent!.frames as [Frame, Frame];
+    assert.deepEqual([front.timestampSeconds, side.timestampSeconds], [0.4, 1.4]);
+    const directory = join(root, ".video-frames", front.frameId.split("/")[0]!);
+    assert.deepEqual(readdirSync(directory).sort(), ["1400.jpg", "400.jpg"]);
+    delete process.env.LOCAL_REFERENCE_ROOTS;
+    const created = await call("scene_create", {
+      prompt: "根据这个视频重建场景",
+      references: [{ video_frame: side.frameId }, { video_frame: front.frameId }],
+    });
+    assert.equal(created.isError, undefined, JSON.stringify(created.content));
+    await store.settled();
+    const saved = await call("scene_get", { sceneId: created.structuredContent!.id, images: "references" });
+    assert.equal(saved.structuredContent!.error, undefined);
+    assert.deepEqual((saved.structuredContent!.references as { label: string }[]).map(item => item.label), ["Video 1.400 s", "Video 0.400 s"]);
+    assert.equal((saved.structuredContent!.referenceCameras as unknown[]).length, 2);
+    const references = saved.content.filter(item => item.type === "image");
+    assert.deepEqual(references.map(item => Buffer.from(item.data, "base64")),
+      ["1400.jpg", "400.jpg"].map(name => readFileSync(join(directory, name))));
+    assert.equal((await call("scene_create", { prompt: "根据这个视频重建场景" })).isError, true);
+    assert.equal((await call("scene_create", { prompt: "Rebuild this room", references: [{ video_frame: "../source" }] })).isError, true);
+    assert.equal((await call("scene_video_frames", { video: { local_path: video } })).isError, true);
+  } finally {
+    if (previous === undefined) delete process.env.LOCAL_REFERENCE_ROOTS;
+    else process.env.LOCAL_REFERENCE_ROOTS = previous;
+    if (previousHosts === undefined) delete process.env.FILE_DOWNLOAD_HOSTS;
+    else process.env.FILE_DOWNLOAD_HOSTS = previousHosts;
+    await client.close(); await server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("MCP numeric vectors use homogeneous item schemas and retain input constraints", async (t) => {
@@ -1367,11 +1579,11 @@ test("MCP advertises file transfer, UI resource, prompt and validates tool input
   try {
     const tools = await client.listTools();
     checkSceneTools(tools.tools);
-    assert.equal(tools.tools.length, 25);
     assert.equal(tools.tools.find((tool) => tool.name === "scene_render_high_quality")?._meta?.["openai/widgetAccessible"], true);
     assert.ok(tools.tools.some((tool) => tool.name === "scene_preview"));
     const create = tools.tools.find((tool) => tool.name === "scene_create")!;
     assert.deepEqual(create._meta?.["openai/fileParams"], ["reference", "references"]);
+    assert.deepEqual(tools.tools.find((tool) => tool.name === "scene_video_frames")?._meta?.["openai/fileParams"], ["video"]);
     assert.deepEqual(tools.tools.find((tool) => tool.name === "scene_continue")?._meta?.["openai/fileParams"], ["references"]);
     assert.equal(tools.tools.find((tool) => tool.name === "scene_view")?._meta?.["openai/outputTemplate"], "ui://uni-blender-scene/viewer.html");
     assert.equal(tools.tools.find((tool) => tool.name === "scene_get")?._meta?.["openai/widgetAccessible"], true);

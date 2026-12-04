@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import { chromium } from "playwright";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { startServer } from "../src/service/server.js";
 
 const evidence = process.argv[2];
@@ -112,10 +113,17 @@ try {
   const client = new Client({ name: "browser-preview-test", version: "1.0.0" });
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL(`${previewOrigin}/mcp`)));
-    const result = await client.callTool({ name: "scene_view", arguments: { sceneId: lightmapSnapshot.id } });
+    const result = await client.callTool({ name: "scene_view", arguments: { sceneId: lightmapSnapshot.id } }) as CallToolResult;
     assert.equal(result.isError, undefined);
     const browserUrl = (result.structuredContent as { browserUrl?: string } | undefined)?.browserUrl;
     assert.equal(typeof browserUrl, "string");
+    assert.ok(result.content.some(item => item.type === "text" && item.text === `[Open preview in browser](${browserUrl})`));
+    const refreshed = await client.callTool({
+      name: "scene_get", arguments: { sceneId: lightmapSnapshot.id, images: "none", viewerState: true },
+    });
+    assert.deepEqual(refreshed.structuredContent, result.structuredContent);
+    assert.equal(result.structuredContent?.reviews, undefined);
+    assert.equal(result.structuredContent?.inspection, undefined);
     lightmapSnapshot.browserUrl = browserUrl;
   } finally { await client.close(); }
   const previewUrl = new URL(lightmapSnapshot.browserUrl);
@@ -130,14 +138,19 @@ try {
   const direct = await browser.newPage();
   try {
     await direct.goto(previewUrl.href);
-    await direct.waitForFunction(() => document.querySelector("#mode-3d")?.getAttribute("aria-pressed") === "true");
-    assert.equal(await direct.locator("#canvas canvas").count(), 1);
+    await direct.locator("#canvas canvas").waitFor({ state: "visible" });
+    assert.equal(await direct.locator("#mode-3d").getAttribute("aria-pressed"), "true");
     assert.equal(await direct.locator("#open-browser").isVisible(), false);
     assert.equal(await direct.locator("#show-browser-link").isVisible(), false);
     assert.equal(await direct.locator("#upload").isVisible(), false);
     await direct.getByRole("treeitem", { name: "Red cube · object" }).click();
     await direct.locator("#selection-box").waitFor({ state: "visible" });
+    const nodePreview = direct.getByRole("region", { name: "Node preview" });
+    await nodePreview.locator("canvas").waitFor({ state: "visible" });
+    assert.equal(await nodePreview.getAttribute("data-node-id"), "cube");
     await direct.screenshot({ path: resolve(root, "viewer-chrome.png") });
+    await direct.getByRole("button", { name: "Clear selection" }).click();
+    assert.equal(await nodePreview.locator("canvas").isVisible(), false);
   } finally { await direct.close(); }
 
   const page = await browser.newPage({ viewport: { width: 960, height: 780 } });
@@ -161,16 +174,22 @@ try {
   const [popup] = await Promise.all([page.waitForEvent("popup", { timeout: 5000 }), openBrowser.click()]);
   await popup.waitForURL(previewUrl.href, { waitUntil: "commit", timeout: 10000 });
   await popup.close();
-  assert.equal(await linkDialog.isVisible(), false);
+  await checkPreviewLink();
   await frame.getByRole("button", { name: "查看预览链接" }).click();
   await checkPreviewLink();
-  for (const mode of ["unsupported", "blocked", "silent"]) {
+  for (const mode of ["unsupported", "acknowledged", "blocked", "silent"]) {
     await page.goto(`${lightmapHost}&browser=${mode}`);
     await openBrowser.click();
     await checkPreviewLink();
     assert.equal(await page.locator("#sent").getAttribute("data-browser-url"),
       mode === "unsupported" ? null : previewUrl.href);
   }
+  await page.goto(`${lightmapHost}&renderOnly=1`);
+  assert.equal(await frame.getByRole("button", { name: "3D", exact: true }).isDisabled(), true);
+  await frame.getByRole("button", { name: "查看预览链接" }).click();
+  await checkPreviewLink();
+  await page.goto(`${lightmapHost}&directAssets=1&truncatedResult=1`);
+  await frame.locator("#canvas canvas").waitFor({ state: "visible", timeout: 30000 });
   console.log("Browser preview opening and link fallback passed");
   await page.goto(`http://127.0.0.1:${(server.address() as { port: number }).port}/?cameras=1`);
   await frame.locator("#reference-select").selectOption("reference-5");
@@ -197,7 +216,7 @@ try {
   const canvas = frame.locator("#canvas canvas");
   assert.equal(await canvas.count(), 1);
   await page.waitForFunction(() => {
-    const canvas = (document.getElementById("viewer") as HTMLIFrameElement).contentDocument?.querySelector("canvas");
+    const canvas = (document.getElementById("viewer") as HTMLIFrameElement).contentDocument?.querySelector<HTMLCanvasElement>("#canvas canvas");
     return Number(canvas?.getAttribute("data-samples")) >= 32;
   }, undefined, { timeout: 60000 });
   const stageBounds = await frame.locator("#stage").boundingBox(); assert.ok(stageBounds);
@@ -241,7 +260,7 @@ try {
   assert.equal(await frame.locator("#selection-box").isVisible(), true);
   await page.waitForFunction(() => {
     const frame = document.getElementById("viewer") as HTMLIFrameElement;
-    const canvas = frame.contentDocument?.querySelector("canvas");
+    const canvas = frame.contentDocument?.querySelector<HTMLCanvasElement>("#canvas canvas");
     return canvas?.getAttribute("data-renderer") === "path-tracing" &&
       Number(canvas.getAttribute("data-samples")) >= 32;
   }, undefined, { timeout: 60000 });
@@ -355,7 +374,7 @@ try {
   assert.equal(await frame.locator("#review-panel button, #review-panel input").count(), 0);
   assert.match(await frame.locator("#status").innerText(), /geometry.*work draft.*iteration 1.*structural/);
   await page.waitForFunction(() => {
-    const canvas = (document.getElementById("viewer") as HTMLIFrameElement).contentDocument?.querySelector("canvas");
+    const canvas = (document.getElementById("viewer") as HTMLIFrameElement).contentDocument?.querySelector<HTMLCanvasElement>("#canvas canvas");
     return canvas?.dataset.previewMode === "structural" && Number(canvas.dataset.samples) >= 32;
   }, undefined, { timeout: 60000 });
   await page.locator("#viewer").screenshot({ path: resolve(root, "viewer-geometry-draft.png") });
@@ -382,7 +401,7 @@ try {
   assert.equal(colorLeaks, 0, "The main composition image must be grayscale");
   await frame.getByRole("button", { name: "3D", exact: true }).click();
   await page.waitForFunction(() => {
-    const canvas = (document.getElementById("viewer") as HTMLIFrameElement).contentDocument?.querySelector("canvas");
+    const canvas = (document.getElementById("viewer") as HTMLIFrameElement).contentDocument?.querySelector<HTMLCanvasElement>("#canvas canvas");
     return canvas?.dataset.previewMode === "structural" && Number(canvas.dataset.samples) >= 32;
   }, undefined, { timeout: 60000 });
   await canvas.screenshot({ path: resolve(root, "viewer-structural-3d.png") });
@@ -391,7 +410,7 @@ try {
   assert.equal(await frame.locator("#review-panel button, #review-panel input").count(), 0);
   await page.goto(lightmapHost);
   await page.waitForFunction(() => {
-    const canvas = (document.getElementById("viewer") as HTMLIFrameElement).contentDocument?.querySelector("#canvas canvas");
+    const canvas = (document.getElementById("viewer") as HTMLIFrameElement).contentDocument?.querySelector<HTMLCanvasElement>("#canvas canvas");
     return canvas?.getAttribute("data-renderer") === "raster" &&
       canvas.getAttribute("data-effects")?.includes("weather") && Number(canvas.getAttribute("data-frame")) >= 3;
   }, undefined, { timeout: 60000 });

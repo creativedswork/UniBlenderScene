@@ -16,6 +16,7 @@ import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js"
 import { DenoiseMaterial, PhysicalCamera, WebGLPathTracer } from "three-gpu-pathtracer";
 import { connectThreeRT } from "./threert-live.js";
 import { keyboardNavigation } from "./navigation.js";
+import { createNodePreview } from "./node-preview.js";
 import { addPlanarReflection, applyLightmaps, captureEnvironment, limitPreviewShadows, limitRasterLights, setPreviewLightEnergy, sharpenThinGlass, type Lightmap } from "./lighting.js";
 import { solarVolumeShader, fogUniforms, shaftUniforms } from "./solar-volumes.js";
 import { maxViewerAssetBytes, type ExportEffects } from "../render-effects.js";
@@ -66,12 +67,14 @@ const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElem
 const app = new App({ name: "UniBlenderScene viewer", version }, {});
 const browserStateUrl = document.body.hasAttribute("data-browser-preview") ? `${location.pathname}/state${location.search}` : "";
 let snapshot: Snapshot | undefined, loadedURL = "", loadingURL = "", mode = "render";
+let requestedSceneId: string | undefined;
 let preferredBackend: "web" | "threert" | undefined = browserStateUrl ? "web" : undefined;
 let threeRTImageKey = "", threeRTRequestPending = false, threeRTWarningsKey = "";
 let liveViewer: Awaited<ReturnType<typeof connectThreeRT>> | undefined;
 let liveConnecting = false, liveWanted = false, liveStatus = "";
 let referenceListKey = "", reviewImagesKey = "", referenceRequest = 0;
 let graphNodes: GraphNode[] = [], selectedNodeId = "";
+let nodePreview: ReturnType<typeof createNodePreview> | undefined;
 const expanded = new Set<string>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 let viewer: {
@@ -110,18 +113,30 @@ async function requestAssetChunk(sceneId: string, name: string, offset: number):
 }
 
 function assetURL(name: string, version: string): Promise<string> {
-  const sceneId = snapshot?.id;
-  if (!sceneId) return Promise.reject(new Error("Scene is unavailable."));
+  const scene = snapshot;
+  if (!scene) return Promise.reject(new Error("Scene is unavailable."));
+  const sceneId = scene.id;
+  const url = name === "render" ? scene.renderUrl : name === "best.png" ? scene.bestRenderUrl :
+    artifact(name) ?? scene.references?.find(view => view.assetName === name)?.url ??
+    scene.referenceCameras?.find(view => view.renderUrl && new URL(view.renderUrl).pathname.split("/").at(-1) === name)?.renderUrl;
   if (browserStateUrl) {
-    const url = name === "render" ? snapshot!.renderUrl : name === "best.png" ? snapshot!.bestRenderUrl :
-      artifact(name) ?? snapshot!.references?.find(view => view.assetName === name)?.url ??
-      snapshot!.referenceCameras?.find(view => view.renderUrl && new URL(view.renderUrl).pathname.split("/").at(-1) === name)?.renderUrl;
     return url ? Promise.resolve(url) : Promise.reject(new Error(`Could not read ${name}.`));
   }
   const key = `${sceneId}:${name}:${version}`;
   const cached = assetURLs.get(key);
   if (cached) return cached;
   const pending = (async () => {
+    if (url) {
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
+        if (response.ok && Number(response.headers.get("content-length")) <= maxViewerAssetBytes) {
+          const blob = await response.blob();
+          if (blob.size <= maxViewerAssetBytes) return URL.createObjectURL(blob);
+        }
+      } catch {
+        // Hosts may block the artifact URL. Use the same MCP asset transport in that case.
+      }
+    }
     const parts: ArrayBuffer[] = [];
     let offset = 0, size = -1, mimeType = "application/octet-stream";
     do {
@@ -147,6 +162,31 @@ function nodeMeshes(id: string): THREE.Mesh[] {
   if (!viewer) return [];
   const included = nodeDescendants(id);
   return [...new Set([...included].flatMap((nodeId) => viewer!.meshesById.get(nodeId) ?? []))];
+}
+
+function updateNodePreview() {
+  const panel = el("node-preview");
+  const viewport = el("node-preview-viewport");
+  const status = el("node-preview-status");
+  const meshes = selectedNodeId ? nodeMeshes(selectedNodeId) : [];
+  delete panel.dataset.nodeId;
+  viewport.hidden = !meshes.length;
+  status.hidden = false;
+  if (!meshes.length) {
+    nodePreview?.show([]);
+    status.textContent = !selectedNodeId ? "Select a node in the graph." : !viewer ?
+      "Node preview will appear when the 3D scene is ready." : "This node has no 3D geometry.";
+    return;
+  }
+  try {
+    (nodePreview ??= createNodePreview(viewport)).show(meshes);
+    status.hidden = true;
+    panel.dataset.nodeId = selectedNodeId;
+  } catch (error) {
+    console.error("Node preview failed:", error);
+    viewport.hidden = true;
+    status.textContent = "Node preview could not be displayed.";
+  }
 }
 
 function nodeDescendants(id: string): Set<string> {
@@ -231,9 +271,10 @@ function selectNode(id: string, focus = true) {
     el<HTMLButtonElement>("selection-clear").disabled = !selectedNodeId;
   }
   el("selection-label").textContent = node?.label ?? "";
+  updateNodePreview();
   if (!node) { el("graph-detail").textContent = ""; updateSelectionBox(); return; }
   const missing = [...nodeDescendants(node.id)].filter((childId) =>
-    graphNodes.some((item) => item.id === childId && item.kind !== "group" && item.status !== "renderable"));
+    graphNodes.some((item) => item.id === childId && item.kind !== "group" && item.status !== "renderable" && item.status !== "effect_only"));
   el("graph-detail").textContent = `${node.description}${missing.length ? ` · ${missing.length} node(s) unavailable in preview` : ""}`;
   if (viewer) { preferredBackend = "web"; setMode("3d"); if (focus) focusNode(id); else updateSelectionBox(); }
   else message("Preview is not ready; the Scene Graph remains available.");
@@ -285,7 +326,7 @@ function renderGraph() {
       button.setAttribute("role", "treeitem"); button.setAttribute("aria-level", String(depth + 1));
       button.setAttribute("aria-selected", String(selectedNodeId === node.id));
       if (descendants) button.setAttribute("aria-expanded", String(expanded.has(node.id)));
-      button.onclick = () => selectNode(node.id);
+      button.onclick = () => selectNode(node.id, !browserStateUrl);
       row.append(toggle, button); list.appendChild(row);
       if (expanded.has(node.id)) append(node.id, depth + 1);
     }
@@ -316,6 +357,8 @@ function dispose() {
   updateSceneStats();
   el("selection-box").style.display = "none";
   if (!viewer) return;
+  nodePreview?.dispose();
+  nodePreview = undefined;
   viewer.weather?.dispose();
   clearInterval(viewer.frameTimer);
   viewer.navigation.dispose();
@@ -344,6 +387,7 @@ function dispose() {
   viewer.renderer.forceContextLoss();
   el("canvas").replaceChildren();
   viewer = undefined;
+  updateNodePreview();
 }
 
 function threeRTLiveUnavailableReason() {
@@ -369,7 +413,15 @@ function setMode(value: string) {
   el("mode-3d").setAttribute("aria-pressed", String(mode === "3d" || mode === "threert"));
   el<HTMLButtonElement>("mode-3d").disabled = !viewer && !(preferredBackend === "threert" && !threeRTLiveUnavailableReason());
   el("canvas").style.display = mode === "3d" ? "flex" : "none";
-  el("render").style.display = mode === "render" && Boolean(el<HTMLImageElement>("render").src) ? "block" : "none";
+  const hasRender = Boolean(el<HTMLImageElement>("render").src);
+  el("render").style.display = mode === "render" && hasRender ? "block" : "none";
+  if (browserStateUrl && mode === "3d" && !viewer?.renderer.domElement.dataset.frame) {
+    el("empty").textContent = "Loading Three.js preview…";
+    el("empty").style.display = "grid";
+  } else if (browserStateUrl && previousMode === "3d" && mode === "render") {
+    el("empty").textContent = "Loading scene render";
+    el("empty").style.display = hasRender ? "none" : "grid";
+  }
   el<HTMLSelectElement>("render-backend").value = mode === "threert" ? "threert" : mode === "3d" ? "web" : preferredBackend ?? "web";
   el("threert-panel").hidden = mode !== "threert";
   el("threert-live").style.display = mode === "threert" ? "flex" : "none";
@@ -841,10 +893,13 @@ function previewEffects(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camer
 
 async function loadModel(url: string) {
   loadingURL = url;
+  const hadViewer = Boolean(viewer);
   if (viewer && loadedURL !== url) {
-    dispose(); loadedURL = ""; graphNodes = snapshot?.plan?.graph ?? []; renderGraph(); setMode("render");
+    dispose(); loadedURL = ""; graphNodes = snapshot?.plan?.graph ?? []; renderGraph();
+    if (!browserStateUrl) setMode("render");
     el<HTMLButtonElement>("mode-3d").disabled = true;
   }
+  if (browserStateUrl && (!hadViewer || mode === "3d")) setMode("3d");
   try {
     const profileURL = await assetURL("render-profile.json", url);
     const profileResponse = await fetch(profileURL);
@@ -1117,6 +1172,7 @@ async function loadModel(url: string) {
         }
       }
       renderer.domElement.dataset.samples = tracer?.samples.toFixed(1) ?? "0";
+      if (browserStateUrl && !renderer.domElement.dataset.frame) el("empty").style.display = "none";
       renderer.domElement.dataset.frame = String(Number(renderer.domElement.dataset.frame ?? 0) + 1);
       rasterDirty = false;
       viewer.gpuFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) ?? undefined;
@@ -1141,13 +1197,16 @@ async function loadModel(url: string) {
     loadedURL = url;
     el<HTMLButtonElement>("mode-3d").disabled = false;
     el("empty").style.display = "none";
-    setMode(mode === "threert" ? "threert" : mode === "render" && preferredBackend === "threert" ? "render" : "3d");
+    setMode(browserStateUrl || mode === "threert" ? mode : mode === "render" && preferredBackend === "threert" ? "render" : "3d");
     renderer.render(scene, camera);
     updateSceneStats(gltf.scene);
-    if (selectedNodeId && graphNodes.some((node) => node.id === selectedNodeId)) focusNode(selectedNodeId);
+    updateNodePreview();
+    if (!browserStateUrl && selectedNodeId && graphNodes.some((node) => node.id === selectedNodeId)) focusNode(selectedNodeId);
   } catch (error) {
     console.error("Scene preview failed:", error);
-    message("3D preview could not be loaded. Use the render or download the Blender file.");
+    if (browserStateUrl && mode === "3d" && !viewer) setMode("render");
+    message(snapshot?.browserUrl ? "3D preview could not be loaded. Open the preview in your browser." :
+      "3D preview could not be loaded. Use the render or download the Blender file.");
   } finally { loadingURL = ""; }
 }
 
@@ -1155,7 +1214,7 @@ function receive(data: unknown) {
   if (!data || typeof data !== "object" || !("id" in data)) return;
   const next = data as Snapshot;
   if (snapshot && snapshot.id !== next.id) {
-    preferredBackend = undefined;
+    preferredBackend = browserStateUrl ? "web" : undefined;
     liveViewer?.dispose(); liveViewer = undefined; liveWanted = false; liveStatus = "";
     dispose(); loadedURL = ""; mode = "render";
     referenceListKey = ""; reviewImagesKey = ""; selectedNodeId = ""; expanded.clear(); graphNodes = [];
@@ -1175,6 +1234,7 @@ function receive(data: unknown) {
     graphNodes = next.plan?.graph ?? [];
     if (selectedNodeId && !graphNodes.some((node) => node.id === selectedNodeId)) selectedNodeId = "";
     renderGraph();
+    updateNodePreview();
   }
   const busy = next.job && ["queued", "running"].includes(next.job.status);
   const state = next.workflowState, presentation = state?.presentation;
@@ -1259,7 +1319,7 @@ function receive(data: unknown) {
   }
   if (next.error) message(next.job?.kind === "threert" ? next.threeRTRender?.error ?? "ThreeRT 渲染失败，可重试或切回网页交互。" : "The scene operation failed. Ask in the conversation to inspect it and retry.");
   const glb = artifact("final.glb");
-  const canOpenInBrowser = !!(next.browserUrl && glb && artifact("render-profile.json") && artifact("scene-graph.json"));
+  const canOpenInBrowser = Boolean(next.browserUrl && (render || glb));
   el("open-browser").hidden = el("show-browser-link").hidden = !canOpenInBrowser;
   if (glb && glb !== loadedURL && glb !== loadingURL) void loadModel(glb);
   setMode(mode);
@@ -1282,11 +1342,20 @@ async function refreshScene(sceneId?: string) {
       receive(await response.json());
       return;
     }
-    const output = await app.callServerTool({ name: "scene_get", arguments: { sceneId, images: "none" } });
-    if (output.isError) throw new Error("Scene refresh failed.");
-    if (snapshot?.id === sceneId) receive(output.structuredContent);
+    const output = await app.callServerTool({ name: "scene_get", arguments: { sceneId, images: "none", viewerState: true } });
+    if ((requestedSceneId ?? snapshot?.id) !== sceneId) return;
+    if (output.isError || output.structuredContent?.id !== sceneId) throw new Error("Scene refresh failed.");
+    receive(output.structuredContent);
   } catch {
-    if (!browserStateUrl) { message("Scene progress could not be refreshed. Check the conversation."); return; }
+    if (!browserStateUrl) {
+      if ((requestedSceneId ?? snapshot?.id) !== sceneId) return;
+      if (snapshot?.id === sceneId) message("Scene progress could not be refreshed. Check the conversation.");
+      else {
+        el("status").textContent = "Preview unavailable";
+        el("empty").textContent = "Reopen the scene preview from the conversation.";
+      }
+      return;
+    }
     if (snapshot) {
       message("场景更新失败。请从 Codex 重新打开预览。");
       timer = setTimeout(() => { void refreshScene(); }, 30000);
@@ -1297,11 +1366,20 @@ async function refreshScene(sceneId?: string) {
   }
 }
 
+app.ontoolinput = ({ arguments: args }) => {
+  const sceneId = args?.sceneId;
+  if (typeof sceneId !== "string" || sceneId === requestedSceneId) return;
+  requestedSceneId = sceneId;
+  if (snapshot?.id === sceneId) return;
+  el("status").textContent = "Loading scene preview";
+  el("empty").textContent = "Loading scene preview";
+  void refreshScene(sceneId);
+};
 app.ontoolresult = async (output) => {
   const next = output.structuredContent as Snapshot | undefined;
-  if (!next?.id) return;
+  if (!next?.id || (requestedSceneId && (next.id !== requestedSceneId || snapshot?.id === next.id))) return;
   receive(next);
-  await refreshScene(next.id);
+  if (!requestedSceneId) await refreshScene(next.id);
 };
 app.onhostcontextchanged = (context) => {
   if (context.theme) document.documentElement.style.colorScheme = context.theme;
@@ -1316,27 +1394,33 @@ function showBrowserPreviewLink() {
   const dialog = el<HTMLDialogElement>("browser-preview-dialog");
   const input = el<HTMLInputElement>("browser-preview-url");
   input.value = url;
+  el("browser-preview-copy-status").textContent = "";
   dialog.showModal();
   input.select();
 }
 
-const openBrowser = el<HTMLButtonElement>("open-browser");
-openBrowser.onclick = async () => {
+el<HTMLButtonElement>("open-browser").onclick = () => {
   const url = snapshot?.browserUrl;
   if (!url) return;
+  // A host can acknowledge the request without opening a browser tab.
+  showBrowserPreviewLink();
   if (app.getHostCapabilities()?.openLinks) {
-    openBrowser.disabled = true;
-    try {
-      if (!(await app.openLink({ url }, { timeout: 2000 })).isError) return;
-    } catch {
-      // Timeouts and transport failures use the same fallback as a rejected link.
-    } finally {
-      openBrowser.disabled = false;
-    }
+    void app.openLink({ url }, { timeout: 2000 }).catch(() => {});
   }
-  if (snapshot?.browserUrl === url) showBrowserPreviewLink();
 };
 el("show-browser-link").onclick = showBrowserPreviewLink;
+el("browser-preview-copy").onclick = async () => {
+  const input = el<HTMLInputElement>("browser-preview-url");
+  const status = el("browser-preview-copy-status");
+  try {
+    await navigator.clipboard.writeText(input.value);
+    status.textContent = "已复制链接";
+  } catch {
+    input.focus();
+    input.select();
+    status.textContent = "按 ⌘C 或 Ctrl+C 复制链接";
+  }
+};
 el("browser-preview-close").onclick = () => el<HTMLDialogElement>("browser-preview-dialog").close();
 el<HTMLSelectElement>("render-backend").onchange = () => {
   preferredBackend = el<HTMLSelectElement>("render-backend").value === "threert" ? "threert" : "web";

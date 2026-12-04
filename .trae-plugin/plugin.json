@@ -1,0 +1,37 @@
+{
+  "name": "uni-blender-scene",
+  "version": "0.10.1",
+  "description": "Blender scene creation and review for TRAE and other agent harnesses, powered by shared Skills and MCP.",
+  "author": {
+    "name": "CreativeDSWork"
+  },
+  "repository": "https://github.com/creativedswork/UniBlenderScene",
+  "keywords": [
+    "blender",
+    "3d",
+    "scene",
+    "mcp",
+    "rendering"
+  ],
+  "skills": "./skills/",
+  "mcp": "./harnesses/trae/mcp.json",
+  "mcpServers": "./harnesses/trae/mcp.json",
+  "environments": [
+    {
+      "command": "node",
+      "version": ">=22"
+    }
+  ],
+  "interface": {
+    "displayName": "UniBlenderScene",
+    "developerName": "CreativeDSWork",
+    "category": "Productivity",
+    "shortDescription": "Create and review editable Blender scenes",
+    "longDescription": "Use shared Skills and a dedicated Blender MCP service to plan scenes, review renders, and deliver editable Blender files and GLBs.",
+    "capabilities": [
+      "Read",
+      "Write",
+      "Interactive"
+    ]
+  }
+}

@@ -13,6 +13,13 @@
   </style>
   <style>
     [data-browser-preview] :is(#render-backend,#fullscreen,#upload){display:none}
+    #node-preview{margin:10px 0;padding:8px;border:1px solid light-dark(#d9d7d0,#414343);border-radius:8px}
+    #graph-panel.collapsed #node-preview{display:none}
+    #node-preview h3{font-size:12px;font-weight:600;margin:0 0 6px}
+    #node-preview-status{margin:0;color:light-dark(#66665f,#adaea7);font-size:11px;line-height:1.4}
+    #node-preview-viewport{height:clamp(80px,22vh,150px);overflow:hidden;border-radius:5px;background:light-dark(#e4e6e2,#282e30)}
+    #node-preview-viewport canvas{width:100%;height:100%;cursor:grab}
+    #node-preview-viewport canvas:active{cursor:grabbing}
     #browser-preview-url{display:block;width:min(620px,75vw);margin:8px 0 12px}
     #threert-panel{padding:8px 16px;border-bottom:1px solid light-dark(#deddd6,#303333);font-size:12px}
     .threert-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -37,7 +44,15 @@
     <button id="fullscreen" aria-label="Expand viewer" title="Expand viewer">⛶</button>
   </header>
   <main id="workspace">
-  <section id="graph-panel" hidden><h2>Scene Graph <button id="graph-collapse" aria-expanded="true">Collapse</button><button id="selection-clear" disabled>Clear selection</button></h2><div id="graph-list" role="tree"></div><p id="graph-detail" role="status"></p></section>
+  <section id="graph-panel" hidden>
+    <h2>Scene Graph <button id="graph-collapse" aria-expanded="true">Collapse</button><button id="selection-clear" disabled>Clear selection</button></h2>
+    <section id="node-preview" aria-labelledby="node-preview-heading">
+      <h3 id="node-preview-heading">Node preview</h3>
+      <p id="node-preview-status" role="status">Select a node in the graph.</p>
+      <div id="node-preview-viewport" hidden></div>
+    </section>
+    <div id="graph-list" role="tree"></div><p id="graph-detail" role="status"></p>
+  </section>
   <section id="preview" aria-label="Scene preview">
   <section id="threert-panel" hidden>
     <div class="threert-bar">
@@ -104,9 +119,11 @@
     </div>
   </dialog>
   <dialog id="browser-preview-dialog" aria-labelledby="browser-preview-label">
-    <label id="browser-preview-label" for="browser-preview-url">复制预览链接，在浏览器中打开</label>
+    <label id="browser-preview-label" for="browser-preview-url">浏览器未打开时，可复制预览链接</label>
     <input id="browser-preview-url" readonly>
+    <button id="browser-preview-copy">复制链接</button>
     <button id="browser-preview-close">关闭</button>
+    <span id="browser-preview-copy-status" role="status"></span>
   </dialog>
   <div id="message" role="status"></div>
   </section>
