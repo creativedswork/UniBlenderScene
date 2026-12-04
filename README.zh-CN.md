@@ -116,8 +116,8 @@ ThreeRT 用渐变天空近似 Blender 的 HDR 环境照明。导出中包含烘�
 
 ## 相关研究
 
-- GTA 启发了插件的开放世界分层构建。先建立共享地形和道路，再将独立复核的子场景（Holon）组装回 Blender 主场景。 [GTA（Tao 等，2026）](https://arxiv.org/abs/2611.23727)
-- Beyond Appearance 启发了光源假设和诊断渲染。插件通过中性光、场景光和关闭指定灯组的对照，检查光落在哪里，以及材质如何响应。 [Beyond Appearance（Luo 等，2026）](https://arxiv.org/abs/2611.24565)
+- [GTA: Generative Tower of Agents for Scalable Holonic Scene Generation](https://arxiv.org/abs/2611.23727)（Tao 等，2026）启发了插件的开放世界分层构建，将独立复核的子场景（Holon）组装到共享地形和道路上。
+- [Beyond Appearance: Evidence-Guided Programmatic 3D Scene Reconstruction with Agentic Lighting Reasoning](https://arxiv.org/abs/2611.24565)（Luo 等，2026）启发了插件的光源假设和诊断渲染，通过中性光、场景光和关闭指定灯光后的画面核对受光效果。
 - [BlenderAlchemy: Editing 3D Graphics with Vision-Language Models](https://arxiv.org/abs/2404.17672)（Huang 等，2024）为本插件的 Leap 和 Tweak 编辑方式以及材质和灯光阶段的候选搜索提供了参考。
 - [VIGA: Vision-as-Inverse-Graphics Agent via Interleaved Multimodal Reasoning](https://arxiv.org/abs/2601.11109)（Yin 等，2026）通过生成代码、渲染、观察和修正的循环，从图片重建可编辑场景。其视觉反馈方法与本插件的场景复核流程相关。
 - [SceneCraft: An LLM Agent for Synthesizing 3D Scene as Blender Code](https://arxiv.org/abs/2403.01248)（Hu 等，2024）通过场景规划、Blender Python 生成和渲染反馈来细化 3D 场景。
