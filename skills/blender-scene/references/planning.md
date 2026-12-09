@@ -51,24 +51,39 @@ together in `appearance`. Identify semantic part regions independently of
 lighting; inspect neutral material diagnostics and intended scene lighting.
 
 Carry each defining relationship from the interpretation into an observable
-criterion. Bind scale, depth and occlusion relationships to geometry or
+criterion. Record non-rigid and scene-wide visual phenomena in
+`visualObservations` across the four domain-agnostic dimensions
+(`surface_character`, `medium_space`, `lighting_optics`, `micro_dressing`) with
+a normalized `regionBox` and `ownerStage`; use `sceneRole: "volume_effect"` or
+`"detail_dressing"` for elastic atmosphere/detail layers that may require
+bounded refinement without disturbing frozen macro architecture or subjects.
+When `learning.recalledChecklists` returns active `visual_checklist` items from
+long-term memory for the scene, audit each item in `plan.recalledMemoryAudit`
+as `applied` or `not_applicable` with a concise reason grounded in the current
+references. Bind scale, depth and occlusion relationships to geometry or
 composition using independent relations and reference checks where applicable.
 Bind defining material distinctions to `materials_base`. For defining visual
 effects, use [appearance targets](appearance-workflow.md) and bind the criterion
 to the first lighting review and subsequent appearance reviews. Use a global
 criterion when an effect defines the overall frame.
 
-The first edit builds every major subject, ground, basic lighting and every
-named `referenceCameras` camera in one recognizable blockout. Fit each camera to
-its paired image, keep camera 1 active and preserve camera names. Later edits
-refine bounded parts without deleting the complete composition.
+The first edit follows a **Camera-First Proxy Blockout**: lock each paired
+camera's lens, elevation, pitch and horizon against the reference alongside a
+recognizable full-scene blockout of every major subject and ground, before
+investing in fine local detail. Keep camera 1 active and preserve camera names.
+Assign simple unlit/flat semantic base colors to major architectural and ground
+regions so `alignment` and `local_crops` expose facade/proportion mismatches
+before composition freezes structure. Later edits refine bounded parts without
+deleting the complete composition.
 
 ## World layout
 
-Use `referenceMode: "world"` for new scene construction, including when
-references guide the world. Use `referenceMode: "reconstruction"` when the
-user requests a faithful reconstruction. Keep explicit camera matches scoped
-to the requested views.
+Use `referenceMode: "reconstruction"` when the user asks to recreate or
+reproduce supplied reference image(s) (e.g. “生成如图所示的场景”, “还原参考图”,
+“rebuild this scene”). Use `referenceMode: "world"` for new or explicitly
+modified 3D world layouts where references guide style or layout and mandatory
+camera matching is scoped to explicitly requested views. Direct reference
+recreation prompts cannot omit paired views under `referenceMode: "world"`.
 
 In world mode, bind a short list of observable spatial requirements to
 `layoutCriterionIds`. Use the Scene Graph and independent relations for
@@ -103,8 +118,11 @@ For multi-subject reconstruction with at least five non-group nodes, scan
 foreground, midground and background independently per view and freeze
 `referenceInventory`: `targetBox`, selected `visualTraits`, `distinctIdentity`
 and `nodeId`. Unique characters, signs, storefronts and landmarks require
-distinct identities. Record exact counts or text only when observed or explicitly
-decided; do not convert a hidden total or uncertain reading into a fact.
+distinct identities. Ground secondary terrain `structure` features (such as
+paths, roads or rock outcrops) in `referenceInventory`; never copy unreferenced
+objects from historical `scene_library_search` cases. Record exact counts or
+text only when observed or explicitly decided; do not convert a hidden total or
+uncertain reading into a fact.
 
 Bind `referenceChecks` before freezing the plan. Use silhouette/box masks for
 each paired view and every prominent foreground/midground inventory element
@@ -123,9 +141,13 @@ from `scene_review`.
 ## Independent plan verification
 
 After every successful `scene_plan`, including corrected resubmissions with the
-same node IDs, call `scene_plan_review` before generation or further edits.
-Inspect the latest stored plan in a separate read-only pass. Use an authorized
-read-only subagent when available; otherwise perform the pass sequentially.
+same node IDs, inspect `scene_get images=plan_overlay` (and use
+`images=reference_grid` when drafting or fixing coordinates) to verify every
+`referenceInventory` box, `referenceChecks` silhouette polygon, `appearanceTargets`
+box and unannotated high-contrast hotspot directly on the reference image before
+calling `scene_plan_review`. Inspect the latest stored plan in a separate
+read-only pass. Use an authorized read-only subagent when available; otherwise
+perform the pass sequentially.
 
 Check `coverage`, `hierarchy`, `spatial` and `stage_checklists`, each with concrete
 evidence. Re-scan every original reference independently of the old inventory

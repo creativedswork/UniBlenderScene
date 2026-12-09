@@ -41,5 +41,7 @@ Optional Codex agent templates are in `harnesses/codex/agents/`. Copy them into 
 project's `.codex/agents/` to register the roles in Codex. They remain templates
 until installed; portable plugin installation does not automatically register
 these TOML files. Cursor plugin subagents live in `harnesses/cursor/agents/` and
-are registered automatically by `.cursor-plugin/plugin.json`. ChatGPT hosts may
+are registered automatically by `.cursor-plugin/plugin.json`. Antigravity plugin
+subagents live in `harnesses/antigravity/agents/` and are installed to `agents/`
+by `npm run install:antigravity`. ChatGPT hosts may
 use different delegation APIs or run the roles sequentially in one conversation.

@@ -1806,6 +1806,8 @@ result = {"ok": True}
   });
   assert.equal(planRes.isError, undefined, JSON.stringify(planRes.content));
 
+  const planOverlayV5 = await call("scene_get", { sceneId, images: "plan_overlay" });
+  assert.equal(planOverlayV5.isError, undefined, JSON.stringify(planOverlayV5.content));
   const planRev = await call("scene_plan_review", {
     sceneId,
     checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "Verified" })),
@@ -2197,6 +2199,8 @@ export async function testLocalGlobalFidelityV6Pipeline(
   });
   assert.equal(planRes.isError, undefined, JSON.stringify(planRes.content));
 
+  const planOverlayV6 = await call("scene_get", { sceneId, images: "plan_overlay" });
+  assert.equal(planOverlayV6.isError, undefined, JSON.stringify(planOverlayV6.content));
   const planRev = await call("scene_plan_review", {
     sceneId,
     checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "OK" })),

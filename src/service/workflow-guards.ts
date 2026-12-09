@@ -429,14 +429,28 @@ export function validateReferenceInventory(
 
   if (selective) return normalized;
 
+  const activeTerrainStructures = assets.filter((asset) => {
+    if (asset.kind !== "structure") return false;
+    const node = graphById.get(asset.nodeId);
+    return Boolean(node && node.sceneRole === "terrain" && !isDelegatedToHolon(node.id) &&
+      node.status !== "hidden" && node.status !== "unsupported");
+  });
+
   for (const asset of assets) {
-    if (!DISCRETE_ASSET_KINDS.has(asset.kind)) continue;
+    const isSecondaryTerrainStructure =
+      asset.kind === "structure" && activeTerrainStructures.length >= 2 &&
+      activeTerrainStructures.some((item) => item.nodeId === asset.nodeId);
+    if (!DISCRETE_ASSET_KINDS.has(asset.kind) && !isSecondaryTerrainStructure) continue;
     const node = graphById.get(asset.nodeId);
     if (!node || isDelegatedToHolon(node.id) || node.status === "hidden" || node.status === "unsupported" || EXEMPT_EFFECT_ROLES.has(node.sceneRole ?? "")) {
       continue;
     }
     if (!groundedNodeIds.has(node.id)) {
-      throw new Error(`Discrete Scene Graph node "${node.id}" (${asset.kind}) is not grounded by any element in referenceInventory.`);
+      throw new Error(
+        isSecondaryTerrainStructure
+          ? `Terrain feature node "${node.id}" (structure) is not grounded by any element in referenceInventory; remove unreferenced paths/outcrops or cite the reference view showing it.`
+          : `Discrete Scene Graph node "${node.id}" (${asset.kind}) is not grounded by any element in referenceInventory.`,
+      );
     }
   }
 

@@ -19,6 +19,7 @@ scene IDs during setup and recovery.
 | Claude Code registration | [Claude Code](references/claude-code.md) |
 | Cursor registration | [Cursor](references/cursor.md) |
 | TRAE registration or refresh | [TRAE](references/trae.md) |
+| Antigravity registration | [Antigravity](references/antigravity.md) |
 | ChatGPT web or remote HTTP deployment | [Remote HTTP](references/remote-http.md) |
 | Service configuration, port ownership, migration or launcher diagnostics | [Operations](../../docs/operations.md), only the relevant section |
 

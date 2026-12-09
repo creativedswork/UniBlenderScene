@@ -381,6 +381,7 @@ if _holon_spec["ports"]:
 export interface RevisionScope {
   nodeIds: string[];
   graphObjects: { nodeId: string; names: string[] }[];
+  allowCameraEdit?: boolean;
 }
 
 export function factorGuardCode(
@@ -388,19 +389,27 @@ export function factorGuardCode(
   approved = false,
   revisionScope?: RevisionScope,
   mutableCompositionNodeIds?: string[],
+  mutableElasticNodeIds?: string[],
+  allowNewElasticNodes = false,
 ): [string, string] {
-  const frozen = revisionScope ? (stage === "composition" ? ["geometry"] : []) :
+  const structuralRevision = revisionScope && !isAppearanceStage(stage) && stage !== "final";
+  const frozen = structuralRevision ? (stage === "composition" ? ["geometry"] : []) :
     stage === "composition" ? ["geometry", "materials", "lighting"] :
     stage === "materials_base" ? ["geometry", "placement", "lighting"] :
     isAppearanceStage(stage) ? ["geometry", "placement"] :
     stage === "final" && approved ? ["geometry", "placement"] : [];
-  if (!frozen.length && !revisionScope) return ["", ""];
-  const [revisionBefore, revisionAfter] = revisionScope ? boundedRevisionGuardCode(revisionScope) : ["", ""];
+  if (!frozen.length && !structuralRevision) return ["", ""];
+  const [revisionBefore, revisionAfter] = structuralRevision ? boundedRevisionGuardCode(revisionScope) : ["", ""];
   const mutableCompNodes = stage === "composition" && !revisionScope ? (mutableCompositionNodeIds ?? []) : [];
+  const mutableElasticNodes = stage === "appearance" && !revisionScope ? (mutableElasticNodeIds ?? []) : [];
+  const elasticEnabled = stage === "appearance" && !revisionScope && (mutableElasticNodes.length > 0 || allowNewElasticNodes);
   return [`
 import hashlib as _scene_hashlib, json as _scene_json
 from array import array as _scene_array
 _scene_mutable_comp_nodes = set(${JSON.stringify(mutableCompNodes)})
+_scene_mutable_elastic_nodes = set(${JSON.stringify(mutableElasticNodes)})
+_scene_elastic_enabled = ${elasticEnabled ? "True" : "False"}
+_scene_elastic_roles = {'volume_effect', 'detail_dressing'}
 def _scene_obj_nid(obj):
     cur = obj
     seen = set()
@@ -411,6 +420,28 @@ def _scene_obj_nid(obj):
             return nid
         cur = cur.parent
     return None
+def _scene_is_elastic_obj(obj):
+    if not _scene_elastic_enabled:
+        return False
+    if obj.type in {'CAMERA', 'LIGHT'}:
+        return False
+    if obj.get('scene_landmark_id') is not None:
+        return False
+    nid = _scene_obj_nid(obj)
+    if nid and nid in _scene_mutable_elastic_nodes:
+        return True
+    role = obj.get('scene_role')
+    if isinstance(role, str) and role in _scene_elastic_roles:
+        return True
+    cur = obj.parent
+    seen = set()
+    while cur is not None and cur.as_pointer() not in seen:
+        seen.add(cur.as_pointer())
+        pr = cur.get('scene_role')
+        if isinstance(pr, str) and pr in _scene_elastic_roles:
+            return True
+        cur = cur.parent
+    return False
 def _scene_digest(value):
     return _scene_hashlib.sha256(_scene_json.dumps(value,sort_keys=True,default=str).encode()).hexdigest()
 def _scene_buffer(items, name, kind, width=1):
@@ -444,7 +475,8 @@ def _scene_factors(requested):
     for o in obs:
         if o.type not in {'LIGHT','CAMERA'}:
             is_mutable_comp = bool(_scene_mutable_comp_nodes and _scene_obj_nid(o) in _scene_mutable_comp_nodes)
-            if 'geometry' in factors and not is_mutable_comp:
+            is_mutable_elastic = _scene_is_elastic_obj(o)
+            if 'geometry' in factors and not is_mutable_comp and not is_mutable_elastic:
                 data = o.data
                 if o.type=='MESH':
                     key=data.as_pointer()
@@ -461,7 +493,7 @@ def _scene_factors(requested):
                             s_names.add(s.material.name if s.material else '')
                 else:
                     factors['materials'].append((o.name,[s.material.name if s.material else None for s in o.material_slots]))
-        if 'placement' in factors and o.type != 'LIGHT': factors['placement'].append((o.name,[list(r) for r in o.matrix_world],o.hide_render,values(o.data) if o.type=='CAMERA' else None))
+        if 'placement' in factors and o.type != 'LIGHT' and not _scene_is_elastic_obj(o): factors['placement'].append((o.name,[list(r) for r in o.matrix_world],o.hide_render,values(o.data) if o.type=='CAMERA' else None))
         if 'lighting' in factors and o.type=='LIGHT': factors['lighting'].append((o.name,[list(r) for r in o.matrix_world],values(o.data),tree(o.data.node_tree)))
     if 'materials' in factors:
         for nid in sorted(mutable_node_mats):
@@ -673,8 +705,9 @@ def _scene_is_scoped(o):
         if parent_tag: return parent_tag in _scene_scope_ids
         parent = parent.parent
     return False
+_scene_allow_camera_edit = bool(_scene_revision_scope.get('allowCameraEdit', False))
 _scene_allowed_objects = {p for p,o in _scene_original_objects.items()
-    if _scene_is_scoped(o) and o.type not in {'LIGHT','CAMERA'}}
+    if (_scene_is_scoped(o) and o.type not in {'LIGHT','CAMERA'}) or (_scene_allow_camera_edit and o.type == 'CAMERA')}
 _scene_protected_objects = {p:_scene_object_state(o) for p,o in _scene_original_objects.items()
     if p not in _scene_allowed_objects}
 _scene_baseline_tags = {p:o.get('scene_node_id') for p,o in _scene_original_objects.items()}
@@ -737,6 +770,13 @@ for _collection in bpy.data.collections:
 if not set(_scene_old_collections).issubset({_scene_pointer(c) for c in bpy.data.collections}):
     _scene_revision_fail('baseline collection removed')
 if _scene_digest(_scene_layers()) != _scene_layer_before: _scene_revision_fail('view layer visibility changed')
+if _scene_allow_camera_edit:
+    for _obj in bpy.data.objects:
+        if _obj.type == 'CAMERA' and _obj.data is not None:
+            if _obj.data.type == 'PERSP' and not (14.0 <= float(_obj.data.lens) <= 120.0):
+                _scene_revision_fail(f'camera {_obj.name} lens {_obj.data.lens:.1f}mm outside [14, 120]mm')
+            if abs(float(_obj.data.shift_x)) > 0.08 + 1e-6 or abs(float(_obj.data.shift_y)) > 0.08 + 1e-6:
+                _scene_revision_fail(f'camera {_obj.name} shift ({_obj.data.shift_x:.3f}, {_obj.data.shift_y:.3f}) exceeds 0.08')
 if _scene_pointer(bpy.context.scene) != _scene_scene_pointer or _scene_digest([
         _scene_pointer(bpy.context.scene.camera),_scene_pointer(bpy.context.scene.world),
         _scene_rna(bpy.context.scene.render),_scene_rna(bpy.context.scene.view_settings),
@@ -803,15 +843,26 @@ bpy.ops.render.render(write_still=True)
 `;
 }
 
-// Render material response under neutral illumination without saving or changing
-// semantic material slots. The scene-light render remains the appearance target.
+// Render material response under radiometrically neutral illumination without saving or
+// changing semantic material slots. Scale-invariant SUN lights + 0.65 ambient world yield
+// ~1.0 reflected radiance on diffuse albedo so a 0.5 albedo renders accurately across both
+// tabletop props and kilometer-scale landscapes.
 export function materialDiagnosticCode(path: string): string {
   return `
+import math as _diag_math
 from mathutils import Vector as _DiagVector
 _diag_scene = bpy.context.scene
 _diag_world = _diag_scene.world
 _diag_lights = [(o, o.hide_render) for o in _diag_scene.objects if o.type == 'LIGHT']
-_diag_settings = (_diag_scene.view_settings.exposure, _diag_scene.render.filepath, _diag_scene.use_nodes)
+_diag_settings = (
+    _diag_scene.view_settings.view_transform,
+    _diag_scene.view_settings.look,
+    _diag_scene.view_settings.exposure,
+    _diag_scene.view_settings.gamma,
+    _diag_scene.render.filepath,
+    _diag_scene.use_nodes,
+    _diag_scene.render.use_compositing,
+)
 _diag_created = []
 _diag_neutral = bpy.data.worlds.new("Material diagnostic world")
 try:
@@ -820,28 +871,29 @@ try:
     _diag_neutral.use_nodes = True
     _diag_bg = _diag_neutral.node_tree.nodes.get('Background')
     _diag_bg.inputs['Color'].default_value = (1, 1, 1, 1)
-    _diag_bg.inputs['Strength'].default_value = 0.8
+    _diag_bg.inputs['Strength'].default_value = 0.65
     _diag_scene.world = _diag_neutral
-    _diag_scene.view_settings.exposure = 0
+    try:
+        _diag_scene.view_settings.view_transform = 'Standard'
+        _diag_scene.view_settings.look = 'None'
+    except Exception:
+        pass
+    _diag_scene.view_settings.exposure = 0.0
+    _diag_scene.view_settings.gamma = 1.0
     _diag_scene.use_nodes = False
-    _diag_points = [o.matrix_world @ _DiagVector(c) for o in _diag_scene.objects
-                    if o.type == 'MESH' and not o.hide_render for c in o.bound_box]
-    if _diag_points:
-        _diag_lo = _DiagVector(tuple(min(p[i] for p in _diag_points) for i in range(3)))
-        _diag_hi = _DiagVector(tuple(max(p[i] for p in _diag_points) for i in range(3)))
-        _diag_center = (_diag_lo + _diag_hi) * 0.5
-        _diag_size = max(1.0, (_diag_hi - _diag_lo).length)
-    else:
-        _diag_center, _diag_size = _DiagVector((0, 0, 0)), 10.0
-    for _diag_offset in [(1, -1, 1.5), (-1, -0.5, 1), (0, 1, 1.5)]:
-        _diag_data = bpy.data.lights.new("Material diagnostic light", 'AREA')
+    _diag_scene.render.use_compositing = False
+    for _diag_dir, _diag_energy, _diag_angle in [
+        ((1.0, -1.0, 1.5), 1.1, 30.0),
+        ((-1.0, 0.5, 1.2), 0.45, 45.0),
+    ]:
+        _diag_data = bpy.data.lights.new("Material diagnostic light", 'SUN')
+        _diag_data.color = (1.0, 1.0, 1.0)
+        _diag_data.energy = _diag_energy
+        _diag_data.angle = _diag_math.radians(_diag_angle)
         _diag_obj = bpy.data.objects.new("Material diagnostic light", _diag_data)
         _diag_created.append((_diag_obj, _diag_data))
         _diag_scene.collection.objects.link(_diag_obj)
-        _diag_obj.location = _diag_center + _DiagVector(_diag_offset) * _diag_size
-        _diag_obj.rotation_euler = (_diag_center - _diag_obj.location).to_track_quat('-Z', 'Y').to_euler()
-        _diag_data.energy = 100 * _diag_size * _diag_size
-        _diag_data.size = _diag_size
+        _diag_obj.rotation_euler = (-_DiagVector(_diag_dir)).normalized().to_track_quat('-Z', 'Y').to_euler()
     ${renderCode(path).trim().split("\n").join("\n    ")}
 finally:
     _diag_scene.world = _diag_world
@@ -851,7 +903,37 @@ finally:
         bpy.data.objects.remove(_obj, do_unlink=True)
         bpy.data.lights.remove(_data)
     bpy.data.worlds.remove(_diag_neutral)
-    (_diag_scene.view_settings.exposure, _diag_scene.render.filepath, _diag_scene.use_nodes) = _diag_settings
+    (
+        _diag_vt,
+        _diag_look,
+        _diag_scene.view_settings.exposure,
+        _diag_scene.view_settings.gamma,
+        _diag_scene.render.filepath,
+        _diag_scene.use_nodes,
+        _diag_scene.render.use_compositing,
+    ) = _diag_settings
+    try:
+        _diag_scene.view_settings.view_transform = _diag_vt
+        _diag_scene.view_settings.look = _diag_look
+    except Exception:
+        pass
+`;
+}
+
+export function referencePngCacheCode(items: { source: string; output: string }[]): string {
+  if (!items.length) return "";
+  return `
+import os as _refcache_os
+for _refcache_item in ${JSON.stringify(items)}:
+    if not _refcache_os.path.exists(_refcache_item["output"]):
+        _refcache_img = bpy.data.images.load(_refcache_item["source"], check_existing=False)
+        try:
+            if min(_refcache_img.size) > 0:
+                _refcache_img.file_format = 'PNG'
+                _refcache_img.filepath_raw = _refcache_item["output"]
+                _refcache_img.save()
+        finally:
+            bpy.data.images.remove(_refcache_img)
 `;
 }
 
@@ -878,8 +960,13 @@ _reference_scene.camera = _reference_cameras[0]
 `;
 }
 
-export function referenceRendersCode(shots: { cameraName: string; image: string; output: string }[]): string {
+export function referenceRendersCode(
+  shots: { cameraName: string; image: string; output: string }[],
+  options: { maxEdge?: number; maxSamples?: number } = {},
+): string {
   if (!shots.length) return "";
+  const maxEdge = Math.max(64, Math.trunc(options.maxEdge ?? 512));
+  const maxSamples = Math.max(1, Math.trunc(options.maxSamples ?? 8));
   return `
 _reference_scene = bpy.context.scene
 _reference_render = _reference_scene.render
@@ -891,14 +978,14 @@ _original_samples = _reference_scene.cycles.samples
 try:
     _reference_render.resolution_percentage = 100
     _reference_render.pixel_aspect_x = _reference_render.pixel_aspect_y = 1
-    _reference_scene.cycles.samples = min(_original_samples, 8)
+    _reference_scene.cycles.samples = min(_original_samples, ${maxSamples})
     for _shot in ${JSON.stringify(shots)}:
         _image = bpy.data.images.load(_shot["image"], check_existing=False)
         try:
             _width, _height = _image.size
         finally:
             bpy.data.images.remove(_image)
-        _scale = min(1, 512 / max(_width, _height))
+        _scale = min(1, ${maxEdge} / max(_width, _height))
         _reference_render.resolution_x = max(4, round(_width * _scale))
         _reference_render.resolution_y = max(4, round(_height * _scale))
         _reference_scene.camera = _reference_scene.objects[_shot["cameraName"]]
@@ -1025,5 +1112,80 @@ finally:
     (_tex_render.resolution_x, _tex_render.resolution_y,
      _tex_render.resolution_percentage, _tex_render.pixel_aspect_x,
      _tex_render.pixel_aspect_y, _tex_render.filepath) = _tex_orig_frame
+`;
+}
+
+export function assetPreflightRenderCode(
+  glbPath: string,
+  tilePaths: [string, string, string, string],
+): string {
+  return `
+import bpy
+from mathutils import Vector
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.gltf(filepath=${JSON.stringify(glbPath)})
+bpy.context.view_layer.update()
+
+scene = bpy.context.scene
+meshes = [o for o in scene.objects if o.type == 'MESH' and not o.hide_render]
+points = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+if not points:
+    raise RuntimeError("Asset preflight found no visible mesh geometry in GLB.")
+mins = Vector(tuple(min(p[i] for p in points) for i in range(3)))
+maxs = Vector(tuple(max(p[i] for p in points) for i in range(3)))
+dims = maxs - mins
+center = (mins + maxs) / 2.0
+radius = max((p - center).length for p in points)
+radius = max(radius, 0.25)
+
+scene.render.engine = 'BLENDER_WORKBENCH'
+scene.display.shading.light = 'STUDIO'
+try:
+    scene.display.shading.color_type = 'TEXTURE'
+except TypeError:
+    scene.display.shading.color_type = 'MATERIAL'
+scene.display.shading.background_type = 'VIEWPORT'
+scene.display.shading.background_color = (0.14, 0.16, 0.20)
+scene.display.shading.show_cavity = True
+scene.render.image_settings.file_format = 'PNG'
+scene.render.image_settings.color_mode = 'RGB'
+scene.render.resolution_x = 256
+scene.render.resolution_y = 256
+scene.render.resolution_percentage = 100
+scene.view_settings.view_transform = 'Standard'
+
+cam_data = bpy.data.cameras.new('PreflightCam')
+cam_data.clip_start = max(0.01, radius * 0.01)
+cam_data.clip_end = max(100.0, radius * 20.0)
+cam_obj = bpy.data.objects.new('PreflightCam', cam_data)
+scene.collection.objects.link(cam_obj)
+scene.camera = cam_obj
+
+views = [
+    ((0.0, -1.0, 0.12), ${JSON.stringify(tilePaths[0])}),
+    ((1.0, 0.0, 0.12), ${JSON.stringify(tilePaths[1])}),
+    ((0.0, 1.0, 0.12), ${JSON.stringify(tilePaths[2])}),
+    ((0.85, -0.85, 0.55), ${JSON.stringify(tilePaths[3])}),
+]
+for direction, out_path in views:
+    vec = Vector(direction).normalized()
+    cam_obj.location = center + vec * radius * 2.85
+    cam_obj.rotation_euler = (center - cam_obj.location).to_track_quat('-Z', 'Y').to_euler()
+    cam_data.type = 'PERSP'
+    cam_data.lens = 50.0
+    scene.render.filepath = out_path
+    bpy.ops.render.render(write_still=True)
+
+dx, dy, dz = float(dims.x), float(dims.y), float(dims.z)
+result = {
+    "meshCount": len(meshes),
+    "polygonCount": sum(len(o.data.polygons) for o in meshes),
+    "dimensions": [round(dx, 4), round(dy, 4), round(dz, 4)],
+    "aspectXY": round(dx / max(dy, 1e-6), 3),
+    "aspectXZ": round(dx / max(dz, 1e-6), 3),
+    "aspectYZ": round(dy / max(dz, 1e-6), 3),
+    "tiles": ${JSON.stringify(tilePaths)},
+}
 `;
 }

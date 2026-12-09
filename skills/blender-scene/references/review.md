@@ -28,11 +28,12 @@ After holon assembly, repeat the route and boundary checks in the parent scene.
 A missing critical connection fails its layout criterion even at a high visual
 score. Base the visual score on the planned scene.
 
-During geometry with an inventory, inspect `images: "local_crops"` and
+During geometry with an inventory, inspect every page of `images: "local_crops"`
+(using `cropOffset` when more than 8 prominent nodes exist) and
 `inspection.summary.referenceMeasurements`. The local panels compare each
 prominent reference crop, matching render crop and 45%/55% blend. Update the
 per-asset/part `nodeChecklist`; inventory-backed geometry acceptance requires
-local-crop inspection. Correct large forms before adding surface detail.
+full local-crop inspection. Correct large forms before adding surface detail.
 
 After each geometry edit, recheck the paired views and structural review views
 for regressions, including unchanged subjects affected by support, terrain,
@@ -86,11 +87,17 @@ visible result in the planned camera. Missing beams, glow or illumination fail
 even when the corresponding light exists. Read
 [appearance workflow](appearance-workflow.md) and review
 `scene_get.expectedCriterionIds`, including persistent global criteria.
-Inspect `images=material_diagnostic` and `images=render` for each edited
-iteration before appearance review. Check semantic regions under neutral light,
-then material response under scene lighting. Check global coverage and contrast
-before local details; a failed global check cannot be traded for fewer local
-failures.
+Inspect `images=material_diagnostic`, `images=render`, and `images=global_diff`
+(1:1 side-by-side reference, render, and multi-channel residual heatmap) for
+each edited iteration before appearance review. Report open-ended
+`perceptualGaps` attributing major visual gaps to `rootLayer`
+(`plan_asset`, `macro_geometry`, `macro_composition`, `elastic_detail_medium`,
+`surface_material`, or `lighting_tone`) with `affectedNodeIds` and
+`affectsCamera` when applicable. Follow `workflowState.recommendedBackprop`
+to route upstream gaps via `scene_plan_patch` or cross-stage `scene_revise`
+within `backpropBudget` instead of compensating with wrong downstream levers. Check semantic regions under neutral light, then material
+response under scene lighting. Check global coverage and contrast before local
+details; a failed global check cannot be traded for fewer local failures.
 
 For reference anchors, measure `referenceAlignment` boxes from the actual
 same-crop render, never from scene coordinates. Composition and final must

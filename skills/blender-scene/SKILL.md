@@ -30,8 +30,8 @@ and any explicit user correction. Apply the conflict procedure in
 [Scene interpretation](references/scene-interpretation.md).
 
 Discover the required tools before creation or resumption: `scene_plan`,
-`scene_plan_review`, `scene_edit`, `scene_get`, `scene_review`, `scene_preview`,
-`scene_review_decision`, `scene_export` and `scene_view`. In an MCP Apps host,
+`scene_plan_review`, `scene_plan_patch`, `scene_edit`, `scene_get`, `scene_review`, `scene_preview`,
+`scene_review_decision`, `scene_revise`, `scene_export` and `scene_view`. In an MCP Apps host,
 verify `scene_view` is callable through the chat connection. Missing tools need
 [blender-setup](../blender-setup/SKILL.md), not another execution channel.
 
@@ -106,21 +106,27 @@ requires user approval. Holons do not reconcile incompatible object versions.
    geometry or composition.
 3. **Freeze and verify the target.** Read planning and the applicable asset,
    reference-check and relation guidance. Select only relevant domain Skills;
-   they supply techniques while this Skill owns execution. Submit `scene_plan`,
-   then independently inspect the latest stored plan with `scene_plan_review`
-   after every successful submission. Fix omissions, unresolved contradictions
-   and failed verification before generation. Resolve every required asset
-   before the first assembly edit; a Provider download is an asset substep,
-   not completion of the scene.
+   they supply techniques while this Skill owns execution. Use `images=reference_grid`
+   to read accurate normalized boxes/polygons before `scene_plan`. Submit `scene_plan`,
+   inspect `images=plan_overlay` to verify every box, silhouette polygon and
+   appearance target aligns with the reference, then independently inspect the
+   latest stored plan with `scene_plan_review` after every successful submission.
+   Fix omissions, mis-aligned boxes and failed verification before generation.
+   Resolve every required asset (and inspect `images=asset_preflight` with
+   `scopeNodeId` to reject bad GLBs before assembly) before the first assembly
+   edit; a Provider download is an asset substep, not completion of the scene.
 4. **Build or refine.** Read Blender code guidance and selected technique
    procedures. Use `scene_edit.code` for structural changes, or `tweaks` for
    supported numeric changes to existing transforms, unlinked material/world
    inputs, light settings or exposure. Use Blender units and radians.
-   The first edit creates a complete recognizable blockout with every major
-   subject and named camera; later edits preserve unrelated geometry.
+   The first edit locks camera intrinsics/horizon and builds a complete
+   recognizable proxy/blockout with every major subject and named camera
+   (Camera-First); later edits preserve unrelated geometry and use flat
+   semantic base colors where helpful to catch facade/proportion errors early.
    Tag directly mapped objects with `obj["scene_node_id"]`, and update mappings
-   and planned/built/hidden status through `scene_graph`. IDs remain stable;
-   `built` means visible mesh intended for export.
+   and planned/built/hidden status through `scene_graph`. IDs remain stable
+   unless extended via `scene_plan_patch`; `built` means visible mesh intended
+   for export.
 5. **Inspect and review.** Poll metadata until completion, then inspect the new
    render once. Use review guidance for exact inspection/criterion bindings,
    local crops, paired views, node checklists, measurements and relations.

@@ -1,0 +1,15 @@
+{
+  "name": "uni-blender-scene",
+  "displayName": "UniBlenderScene",
+  "version": "0.10.2",
+  "description": "Blender scene creation and review for Codex, Claude Code, Cursor, TRAE, Antigravity, and other agent harnesses, powered by shared Skills and MCP.",
+  "author": {
+    "name": "CreativeDSWork"
+  },
+  "repository": "https://github.com/creativedswork/UniBlenderScene",
+  "suggestedPrompts": [
+    "Reconstruct this scene from all reference views. Use available 3D API Providers for standalone objects, confirm generation costs, verify spatial relationships, and pause after composition for my approval before materials.",
+    "Create a simple room with a floor, two walls, a cube pedestal and a sphere on top using warm lighting, pause for composition approval, and deliver a render, .blend, and GLB.",
+    "Check my local UniBlenderScene setup, Blender bridge, and available scene_* MCP tools."
+  ]
+}

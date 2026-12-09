@@ -152,8 +152,13 @@ Provider session, concurrency, cost, reference-choice or recovery requirements.
 During asset generation, only the coordinator calls `scene_asset_strategy` and
 other scene mutation tools.
 Register completed local GLBs as they arrive, in any order, retaining their
-node-to-task mapping. Keep completed results if another task fails; follow that
-Provider's recovery rules without automatically recreating or canceling tasks.
+node-to-task mapping. Before importing a downloaded GLB into the full scene,
+inspect `scene_get images=asset_preflight` with `scopeNodeId=<node-id>` to
+compare the four-view GLB render and aspect ratios side-by-side against
+`referenceCrop`; reject and regenerate malformed or wrong-proportion assets at
+the gate instead of distorting scene layout around them. Keep completed results
+if another task fails; follow that Provider's recovery rules without
+automatically recreating or canceling tasks.
 Continue observing already-running independent tasks within the authorized scope.
 Missing, failed or pending assets keep assembly blocked. After every required
 asset resolves, use serial `scene_edit` operations to import, tag, place and
