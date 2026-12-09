@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A Blender scene creation and review plugin for **Codex**, **Claude Code**, **Cursor**, and **TRAE**.
+A Blender scene creation and review plugin for **Codex**, **Claude Code**, **Cursor**, **TRAE**, and **Antigravity**.
 
 Turn reference images or text into editable Blender scenes. Combine your agent
 harness with 3D APIs such as [Tripo](https://developers.tripo3d.ai/en/docs/introduction)
@@ -19,6 +19,7 @@ and interactive presentation with [Meshy's ThreeRT](https://github.com/meshy-dev
 | Claude Code | Load the plugin; inspect renders and access `.blend`/GLB files from the terminal |
 | Cursor | Install locally with `npm run install:cursor` (or load via Cursor CLI); review renders and open interactive previews in Chat |
 | TRAE | Install globally with `npm run install:trae`; load shared Skills and the managed MCP service in a scene workspace |
+| Antigravity | Install globally with `npm run install:antigravity`; auto-loads shared Skills, workflow rule, subagents, managed MCP service, and MCP Apps previews |
 | Other agent harnesses | Connect to the MCP service and load the scene workflow instructions; preview support depends on the host |
 
 ## Showcases
@@ -64,7 +65,7 @@ The three rainy circuit renders use the same low-angle camera. The headlights il
 
 Shared Skills guide planning and visual review, a dedicated Blender service
 builds and renders the scene, and the viewer supports interactive inspection.
-Codex, Claude Code, Cursor, and TRAE use the same scene workflow.
+Codex, Claude Code, Cursor, TRAE, and Antigravity use the same scene workflow.
 
 Standalone objects use an applicable, separately configured 3D asset provider;
 connect Tripo, Meshy or another provider through your agent harness's tools or
@@ -98,6 +99,11 @@ release ZIP (or after running `npm ci && npm run build` in a source checkout):
   separate scene workspace in TRAE and start a new chat.
   Select UniBlenderScene and verify the scene Skills and MCP tools.
   See [TRAE setup](docs/operations.md#trae).
+- **Antigravity:** run `npm run install:antigravity` from the plugin root to
+  install the native bundle (Skills, workflow rule, subagents, and managed MCP
+  server) to `~/.gemini/config/plugins/uni-blender-scene`. Open a separate scene
+  workspace, start a new chat, and verify `blender-scene` and the `scene_*` MCP
+  tools. See [Antigravity setup](docs/operations.md#antigravity).
 
 ## Scene workflow
 
@@ -152,7 +158,7 @@ Learning runs during agent tasks; it does not change model weights. See the
 ## Interactive 3D preview
 
 Ask the agent to open the preview in a host that supports MCP Apps (such as
-Codex or Cursor Desktop). You can:
+Codex, Cursor Desktop, or Antigravity). You can:
 
 - Orbit, zoom, pan and reset the camera.
 - Click the Three.js or ThreeRT view: W/S moves along the viewing direction, including up or down when tilted; A/D moves sideways. Hold Shift to move faster.
@@ -208,7 +214,7 @@ See [preview setup](docs/operations.md#threert-setup-and-limits) to enable Three
 ## Documentation
 
 - [Quick-start guide](docs/quick-start.md): local dependency checks and
-  host setup for Codex, Claude Code, Cursor, and TRAE.
+  host setup for Codex, Claude Code, Cursor, TRAE, and Antigravity.
 - [Service setup and deployment](docs/operations.md): local runtime, plugin
   source, remote connection, configuration, and packaging.
 - [Scene Skill](skills/blender-scene/SKILL.md): scene workflow and tool use.

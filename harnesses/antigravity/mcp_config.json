@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "mcp": {
+      "command": "/bin/sh",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/codex-mcp.sh",
+        "--import",
+        "${PLUGIN_ROOT}/node_modules/tsx/dist/loader.mjs",
+        "${PLUGIN_ROOT}/scripts/codex-mcp.ts"
+      ]
+    }
+  }
+}

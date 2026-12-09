@@ -4,6 +4,8 @@ import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import test from "node:test";
+import { ANTIGRAVITY_MCP_SERVER_NAME, installAntigravityPlugin } from "../scripts/install-antigravity.js";
+import { sceneToolNames } from "../scripts/check-mcp-tools.js";
 import { installCursorPlugin, parseJsonc } from "../scripts/install-cursor.js";
 import { installTraePlugin } from "../scripts/install-trae.js";
 
@@ -17,17 +19,32 @@ function assertRelativePluginPath(value: unknown, field: string): string {
   return path.replace(/^\.\//, "");
 }
 
-test("Codex, Cursor, and TRAE launch the local package and configure switches all harnesses to HTTP", async () => {
+test("Codex, Cursor, TRAE, and Antigravity launch the local package and configure switches all harnesses to HTTP", async () => {
   const portable = await json("plugin.json");
   const claude = await json(".claude-plugin/plugin.json");
   const cursor = await json(".cursor-plugin/plugin.json");
   const trae = await json(".trae-plugin/plugin.json");
+  const antigravity = await json(".antigravity-plugin/plugin.json");
   const pkg = await json("package.json");
   assert.equal(portable.name, "uni-blender-scene");
-  for (const manifest of [claude, cursor, trae, pkg]) {
+  for (const manifest of [claude, cursor, trae, antigravity, pkg]) {
     assert.equal(manifest.name, portable.name);
     assert.equal(manifest.version, portable.version);
   }
+  const allowedAntigravityKeys = new Set([
+    "name", "displayName", "version", "description", "author",
+    "homepage", "repository", "logo", "suggestedPrompts", "disabled",
+  ]);
+  for (const key of Object.keys(antigravity)) {
+    assert.ok(allowedAntigravityKeys.has(key), `Unexpected top-level field "${key}" in .antigravity-plugin/plugin.json`);
+  }
+  assert.ok(
+    Array.isArray(antigravity.suggestedPrompts) &&
+      antigravity.suggestedPrompts.length >= 1 &&
+      antigravity.suggestedPrompts.length <= 3 &&
+      antigravity.suggestedPrompts.every((prompt: unknown) => typeof prompt === "string" && prompt.trim().length > 0),
+    "Antigravity manifest should declare 1-3 non-empty suggestedPrompts",
+  );
   assert.equal((await json(".agents/plugins/marketplace.json")).plugins[0].name, portable.name);
   assert.equal((await json(".claude-plugin/marketplace.json")).plugins[0].name, portable.name);
   assert.equal(claude.skills, undefined, "Claude discovers the shared root skills/ by convention");
@@ -61,6 +78,16 @@ test("Codex, Cursor, and TRAE launch the local package and configure switches al
   }
   assert.match(await readFile(join(cursorAgentsPath, "blender-reviewer.md"), "utf8"), /readonly:\s*true/);
 
+  const antigravityRule = await readFile("harnesses/antigravity/rules/AGENTS.md", "utf8");
+  assert.ok(!antigravityRule.startsWith("---\n"), "Antigravity plugin rules/AGENTS.md must be plain markdown without frontmatter");
+  const antigravityAgents = (await readdir("harnesses/antigravity/agents")).filter((name) => name.endsWith(".md")).sort();
+  assert.deepEqual(antigravityAgents, ["blender-builder.md", "blender-reviewer.md"]);
+  for (const file of antigravityAgents) {
+    const content = await readFile(join("harnesses/antigravity/agents", file), "utf8");
+    const expectedName = file.replace(/\.md$/, "");
+    assert.match(content, new RegExp(`^---\\n[\\s\\S]*?name:\\s*${expectedName}\\b[\\s\\S]*?description:\\s*.+[\\s\\S]*?subagent:\\s*true[\\s\\S]*?\\n---`));
+  }
+
   const root = await mkdtemp(join(tmpdir(), "uni-blender-plugin-"));
   try {
     for (const path of ["mcp.json", "harnesses"]) await cp(path, join(root, path), { recursive: true });
@@ -69,12 +96,31 @@ test("Codex, Cursor, and TRAE launch the local package and configure switches al
       (await json(join(root, claudeMcpPath))).mcpServers[portable.name],
       (await json(join(root, cursorMcpPath))).mcpServers[portable.name],
       (await json(join(root, traeMcpPath))).mcpServers[portable.name],
+      (await json(join(root, "harnesses/antigravity/mcp_config.json"))).mcpServers[ANTIGRAVITY_MCP_SERVER_NAME],
     ];
+    for (const toolName of sceneToolNames) {
+      const prefixed = `mcp_${antigravity.name}_${ANTIGRAVITY_MCP_SERVER_NAME}_${toolName}`;
+      assert.ok(
+        prefixed.length <= 64,
+        `Antigravity MCP tool identifier "${prefixed}" (${prefixed.length} chars) exceeds the 64-character limit`,
+      );
+    }
     const before = await connections();
-    assert.deepEqual(before.map((server) => server.type), ["stdio", "http", "stdio", undefined]);
+    assert.deepEqual(before.map((server) => server.type), ["stdio", "http", "stdio", undefined, undefined]);
     assert.deepEqual(before[3], { command: "./scripts/trae-mcp.sh", args: [] });
     assert.ok((await stat(assertRelativePluginPath(before[3].command, "trae.command"))).mode & 0o111);
     assert.ok(!JSON.stringify(before[3]).includes("${"), "TRAE launch must not depend on another host's path variables");
+    assert.equal(before[4].command, "/bin/sh");
+    assert.ok(!before[4].command.includes("${"), "Antigravity expands ${PLUGIN_ROOT} in args, not command");
+    assert.deepEqual(before[4].args, [
+      "${PLUGIN_ROOT}/scripts/codex-mcp.sh",
+      "--import",
+      "${PLUGIN_ROOT}/node_modules/tsx/dist/loader.mjs",
+      "${PLUGIN_ROOT}/scripts/codex-mcp.ts",
+    ]);
+    assert.equal(execFileSync(before[4].command, [before[4].args[0].replace("${PLUGIN_ROOT}", resolve(".")), "--version"], {
+      encoding: "utf8", env: { PATH: dirname(process.execPath) },
+    }).trim(), process.version);
     assert.equal(before[0].command, "./scripts/codex-mcp.sh");
     assert.equal(before[0].args.at(-1), "${PLUGIN_ROOT}/scripts/codex-mcp.ts");
     assert.equal(execFileSync(resolve(before[0].command), ["--version"], {
@@ -102,6 +148,7 @@ test("Codex, Cursor, and TRAE launch the local package and configure switches al
     assert.deepEqual(after, [
       { type: "streamable-http", url: "https://blender.example.test/mcp" },
       { type: "http", url: "https://blender.example.test/mcp" },
+      { url: "https://blender.example.test/mcp" },
       { url: "https://blender.example.test/mcp" },
       { url: "https://blender.example.test/mcp" },
     ]);
@@ -248,6 +295,141 @@ test("installCursorPlugin copies plugin without duplicate mcpServers and registe
       join(installed.pluginDir, "scripts/codex-mcp.ts"),
     ]);
     assert.equal(globalMcp.mcpServers["uni-blender-scene"].type, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("installAntigravityPlugin stages native Antigravity layout, preserves env overrides, and leaves config.json untouched", async () => {
+  const root = await mkdtemp(join(tmpdir(), "uni-blender-antigravity-install-"));
+  const source = join(root, "source");
+  const workspace = join(root, "scene workspace");
+  const antigravityHome = join(root, "antigravity-home");
+  try {
+    for (const directory of [
+      ".antigravity-plugin",
+      ".claude-plugin",
+      ".cursor-plugin",
+      ".trae-plugin",
+      ".agents/plugins",
+      "harnesses/antigravity/rules",
+      "harnesses/antigravity/agents",
+      "dist",
+      ".canova/runs",
+      ".git",
+      "skills/blender-scene",
+      "scripts",
+    ]) {
+      await mkdir(join(source, directory), { recursive: true });
+    }
+    for (const file of [
+      ".antigravity-plugin/plugin.json",
+      "plugin.json",
+      ".claude-plugin/plugin.json",
+      ".cursor-plugin/plugin.json",
+      ".trae-plugin/plugin.json",
+      ".agents/plugins/marketplace.json",
+      "harnesses/antigravity/mcp_config.json",
+      "harnesses/antigravity/rules/AGENTS.md",
+      "harnesses/antigravity/agents/blender-builder.md",
+      "harnesses/antigravity/agents/blender-reviewer.md",
+      "scripts/codex-mcp.sh",
+    ]) {
+      await cp(file, join(source, file));
+    }
+    await writeFile(join(source, "AGENTS.md"), "# Contributor rules\n");
+    await writeFile(join(source, "CLAUDE.md"), "# Contributor rules\n");
+    await writeFile(join(source, "dist/widget.html"), "<!doctype html><title>test</title>");
+    await writeFile(join(source, ".env"), "SECRET=1\n");
+    await writeFile(join(source, ".env.example"), "PORT=4312\n");
+    await writeFile(join(source, ".canova/runs/scene.json"), "{}");
+    await writeFile(join(source, "skills/blender-scene/SKILL.md"), "---\nname: blender-scene\ndescription: test\n---\n");
+
+    await mkdir(antigravityHome, { recursive: true });
+    const configPath = join(antigravityHome, "config.json");
+    await writeFile(configPath, '{"userSettings":{"keep":true}}');
+
+    const installed = await installAntigravityPlugin({ sourceRoot: source, workspace, antigravityHome });
+    assert.equal(installed.pluginName, "uni-blender-scene");
+    assert.equal(installed.pluginDir, join(antigravityHome, "plugins/uni-blender-scene"));
+    assert.equal(await readFile(configPath, "utf8"), '{"userSettings":{"keep":true}}', "Installer must never modify Antigravity config.json");
+
+    assert.deepEqual(await json(installed.manifestPath), await json(".antigravity-plugin/plugin.json"));
+    assert.deepEqual(await json(installed.mcpConfigPath), await json("harnesses/antigravity/mcp_config.json"));
+    assert.equal(
+      await readFile(join(installed.pluginDir, "rules/AGENTS.md"), "utf8"),
+      await readFile("harnesses/antigravity/rules/AGENTS.md", "utf8"),
+    );
+    assert.equal(
+      await readFile(join(installed.pluginDir, "agents/blender-builder.md"), "utf8"),
+      await readFile("harnesses/antigravity/agents/blender-builder.md", "utf8"),
+    );
+    assert.equal(
+      await readFile(join(installed.pluginDir, "agents/blender-reviewer.md"), "utf8"),
+      await readFile("harnesses/antigravity/agents/blender-reviewer.md", "utf8"),
+    );
+    assert.ok((await stat(join(installed.pluginDir, "skills/blender-scene/SKILL.md"))).isFile());
+    assert.ok((await stat(join(installed.pluginDir, "scripts/codex-mcp.sh"))).mode & 0o111);
+    assert.ok((await stat(join(installed.pluginDir, ".env.example"))).isFile());
+    assert.ok((await stat(workspace)).isDirectory());
+
+    for (const removed of [
+      ".git", ".canova", ".env", ".antigravity-plugin",
+      ".claude-plugin", ".cursor-plugin", ".trae-plugin", ".agents", "AGENTS.md", "CLAUDE.md",
+    ]) {
+      await assert.rejects(stat(join(installed.pluginDir, removed)));
+    }
+
+    const installedMcp = await json(installed.mcpConfigPath);
+    installedMcp.mcpServers[ANTIGRAVITY_MCP_SERVER_NAME].env = { RUNS_ROOT: join(root, "saved-runs") };
+    await writeFile(installed.mcpConfigPath, JSON.stringify(installedMcp));
+    await writeFile(join(installed.pluginDir, "stale.txt"), "previous version");
+
+    await installAntigravityPlugin({ sourceRoot: source, antigravityHome });
+    assert.deepEqual(
+      (await json(installed.mcpConfigPath)).mcpServers[ANTIGRAVITY_MCP_SERVER_NAME].env,
+      { RUNS_ROOT: join(root, "saved-runs") },
+    );
+
+    await writeFile(installed.mcpConfigPath, JSON.stringify({
+      mcpServers: {
+        "uni-blender-scene": {
+          command: "/bin/sh",
+          args: [],
+          env: { RUNS_ROOT: join(root, "legacy-runs") },
+        },
+      },
+    }));
+    await installAntigravityPlugin({ sourceRoot: source, antigravityHome });
+    const migratedMcp = await json(installed.mcpConfigPath);
+    assert.deepEqual(Object.keys(migratedMcp.mcpServers), [ANTIGRAVITY_MCP_SERVER_NAME]);
+    assert.deepEqual(
+      migratedMcp.mcpServers[ANTIGRAVITY_MCP_SERVER_NAME].env,
+      { RUNS_ROOT: join(root, "legacy-runs") },
+    );
+    assert.deepEqual(
+      await json(join(source, "harnesses/antigravity/mcp_config.json")),
+      await json("harnesses/antigravity/mcp_config.json"),
+    );
+    await assert.rejects(stat(join(installed.pluginDir, "stale.txt")));
+
+    for (const directory of [source, join(source, "scenes")]) {
+      await assert.rejects(
+        installAntigravityPlugin({ sourceRoot: source, workspace: directory, antigravityHome }),
+        /outside the plugin checkout/,
+      );
+      await assert.rejects(
+        installAntigravityPlugin({ sourceRoot: source, antigravityHome: directory }),
+        /outside the plugin checkout/,
+      );
+    }
+
+    await rm(join(source, "dist/widget.html"));
+    await assert.rejects(
+      installAntigravityPlugin({ sourceRoot: source, workspace, antigravityHome }),
+      /Missing built viewer/,
+    );
+    assert.ok((await stat(join(installed.pluginDir, "dist/widget.html"))).isFile(), "Failed prerequisites leave the installed copy intact");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

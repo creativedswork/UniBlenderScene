@@ -95,6 +95,13 @@ mkdir -p ../UniBlenderScenes
   and select `uni-blender-scene`. Verify the `blender-scene` Skill and the
   `scene_get` / `scene_view` MCP tools. See [TRAE setup](operations.md#trae)
   for the native manifest, global installation, and verification limits.
+- **Antigravity:** from the extracted release ZIP or built checkout, run
+  `npm run install:antigravity` to install the native plugin bundle to
+  `~/.gemini/config/plugins/uni-blender-scene` (Skills, workflow rule,
+  subagents, and managed MCP server; no `config.json` edit required). Open the
+  separate scene directory, start a new chat, and verify that `blender-scene`
+  and the `scene_get` / `scene_view` MCP tools are available. See
+  [Antigravity setup](operations.md#antigravity).
 - **Other hosts or remote services:** follow
   [service setup and deployment](operations.md) for the host's connection and
   authentication requirements.

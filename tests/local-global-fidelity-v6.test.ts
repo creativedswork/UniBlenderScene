@@ -470,6 +470,7 @@ test("Task 2: images='local_crops' builds 1:1 side-by-side crop comparison panel
           },
         },
       });
+      await client.callTool({ name: "scene_get", arguments: { sceneId, images: "plan_overlay" } });
       await client.callTool({
         name: "scene_plan_review",
         arguments: {

@@ -184,6 +184,45 @@ preview were not verified. Marketplace publication is separate from local
 installation; see the
 [TRAE plugin guide](https://docs.trae.cn/ide_marketplace).
 
+### Antigravity
+
+The native manifest [`.antigravity-plugin/plugin.json`](../.antigravity-plugin/plugin.json)
+declares Antigravity's plugin metadata (`name`, `displayName`, `version`,
+`description`, `author`, `repository`, and `suggestedPrompts`). Its MCP entry
+in [`harnesses/antigravity/mcp_config.json`](../harnesses/antigravity/mcp_config.json)
+runs `/bin/sh` with `${PLUGIN_ROOT}/scripts/codex-mcp.sh` and
+`${PLUGIN_ROOT}/scripts/codex-mcp.ts`, which starts or reuses the same managed
+local HTTP service (`127.0.0.1:4312`) and dedicated Blender bridge
+(`127.0.0.1:9877`). Using `/bin/sh` as `command` keeps `${PLUGIN_ROOT}`
+expansion inside `args`, matching Antigravity's runtime plugin loader.
+
+Install Node.js 22+ and Blender 4.5+ on the machine running Antigravity. From
+the extracted release ZIP or a built source checkout (`npm ci && npm run build`),
+install globally:
+
+```bash
+npm run install:antigravity
+```
+
+The installer copies the plugin and runtime dependencies into
+`~/.gemini/config/plugins/uni-blender-scene` (set `ANTIGRAVITY_HOME` to use a
+different config directory), stages `.antigravity-plugin/plugin.json` as root
+`plugin.json`, writes `mcp_config.json`, copies `harnesses/antigravity/rules/AGENTS.md`
+to `rules/AGENTS.md` and `harnesses/antigravity/agents/*.md` to `agents/`, keeps
+the shared `skills/`, and omits repository contributor instructions, secrets,
+and runtime data. On reinstall, it preserves any custom `env` values already set
+in the installed `mcp_config.json`. It does not modify `~/.gemini/config/config.json`:
+Antigravity discovers directories under `~/.gemini/config/plugins/` automatically,
+and the plugin can be toggled from the Customizations UI.
+
+Open a separate scene workspace outside the plugin checkout, start a new chat,
+and verify that `blender-scene` and the `scene_get` / `scene_view` /
+`scene_appearance_evidence` MCP tools (under the namespaced server
+`uni-blender-scene_mcp`) are available. `scene_view` serves the bundled
+`text/html;profile=mcp-app` viewer for Antigravity's MCP Apps renderer; use
+`scene_view` after a completed render to verify interactive 3D preview rendering
+in your client. Marketplace publication is separate from local installation.
+
 ## Validate Claude Code
 
 From the repository root, validate both native manifests:
@@ -500,8 +539,8 @@ npm run configure -- https://YOUR_SERVICE_ORIGIN
 ```
 
 This switches root `mcp.json` to the remote HTTP transport and updates
-`harnesses/claude-code/mcp.json`, `harnesses/cursor/mcp.json`, and
-`harnesses/trae/mcp.json` to the same
+`harnesses/claude-code/mcp.json`, `harnesses/cursor/mcp.json`,
+`harnesses/trae/mcp.json`, and `harnesses/antigravity/mcp_config.json` to the same
 endpoint.
 Keep the key in connection settings, outside manifests. The service supports
 fixed bearer-key authentication for private connections. It does not implement

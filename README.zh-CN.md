@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-面向 **Codex**、**Claude Code**、**Cursor** 和 **TRAE** 的 Blender 场景创建与复核插件。
+面向 **Codex**、**Claude Code**、**Cursor**、**TRAE** 和 **Antigravity** 的 Blender 场景创建与复核插件。
 
 将参考图或文字描述转化为可编辑的 Blender 场景。通过 Agent 运行环境（Agent harness）配合 [Tripo](https://developers.tripo3d.ai/en/docs/introduction)、[Meshy](https://docs.meshy.ai/en/api) 等 3D API 生成单体资产，再在 Blender 中组装和细化场景。
 
@@ -14,6 +14,7 @@
 | Claude Code | 加载插件，在终端中查看渲染图并获取 `.blend` / GLB 文件 |
 | Cursor | 通过 `npm run install:cursor` 本地安装（或通过 Cursor CLI 加载），查看渲染图并在对话中打开交互预览 |
 | TRAE | 通过 `npm run install:trae` 全局安装，在场景项目中加载共享 Skills 和托管 MCP 服务 |
+| Antigravity | 通过 `npm run install:antigravity` 全局安装，自动发现共享 Skills、工作流规则、子代理、托管 MCP 服务与 MCP Apps 预览 |
 | 其他 Agent 运行环境 | 连接 MCP 服务并加载场景工作流指引；预览能力取决于客户端 |
 
 ## 效果展示
@@ -57,7 +58,7 @@
 
 ![UniBlenderScene 模块的三层结构示意图](docs/plugin-modules.svg)
 
-共享 Skills 指导场景规划和视觉复核，专用 Blender 服务负责构建与渲染，预览器支持交互检查。Codex、Claude Code、Cursor 和 TRAE 使用同一套场景工作流。
+共享 Skills 指导场景规划和视觉复核，专用 Blender 服务负责构建与渲染，预览器支持交互检查。Codex、Claude Code、Cursor、TRAE 和 Antigravity 使用同一套场景工作流。
 
 独立物体使用适用且已单独配置的 3D 资产服务。通过 Agent 运行环境中的工具或 Skills 接入 Tripo、Meshy 等服务后，Agent 会将生成的资产导入 Blender，进行摆放与场景复核。房间表面和简单几何体可以程序化生成；没有适用的资产服务时，工作流可回退到 Blender 建模。服务访问权限、API Key 和生成费用需要单独配置。详见[资产工作流](skills/blender-scene/references/assets.md)。
 
@@ -69,6 +70,7 @@
 - **Claude Code：** 在插件根目录运行 `node --import tsx scripts/start-local.ts` 启动本地服务，再在独立的场景项目目录中执行 `claude --plugin-dir /absolute/path/to/UniBlenderScene`。详见 [Claude Code 配置](docs/operations.md#claude-code)。
 - **Cursor：** 在插件根目录运行 `npm run install:cursor`，然后重启 Cursor 或执行 `Developer: Reload Window`。脚本会将 Skills、工作流规则和子代理复制到 `~/.cursor/plugins/local/uni-blender-scene`，并在全局 `~/.cursor/mcp.json` 中注册 `uni-blender-scene`，使 Cursor 桌面端能够自动管理本地服务并在对话中内联打开 MCP Apps 3D 预览。Cursor CLI 可直接执行 `agent --plugin-dir /absolute/path/to/UniBlenderScene`。详见 [Cursor 配置](docs/operations.md#cursor)。
 - **TRAE：** 在插件根目录运行 `npm run install:trae` 全局安装插件，在 TRAE 中打开独立场景项目并开始新对话。选择 `uni-blender-scene`，检查场景 Skills 和 MCP 工具是否可用。详见 [TRAE 配置](docs/operations.md#trae)。
+- **Antigravity：** 在插件根目录运行 `npm run install:antigravity`，将原生插件包（Skills、工作流规则、子代理与托管 MCP 服务）安装到 `~/.gemini/config/plugins/uni-blender-scene`（无需手动修改 `config.json`）。在独立场景项目中开始新对话，检查 `blender-scene` 与 `scene_*` MCP 工具是否可用。详见 [Antigravity 配置](docs/operations.md#antigravity)。
 
 ## 场景工作流
 
@@ -92,7 +94,7 @@ Agent 负责规划和视觉判断；服务负责执行 Blender 操作、保存�
 
 ## 交互式 3D 预览
 
-在支持 MCP Apps 的客户端（如 Codex、Cursor 桌面端）中，让 Agent 打开预览。你可以：
+在支持 MCP Apps 的客户端（如 Codex、Cursor 桌面端、Antigravity）中，让 Agent 打开预览。你可以：
 
 - 旋转视角、缩放、平移和重置相机。
 - 点击 Three.js 或 ThreeRT 画面后，W/S 沿视线前后移动，俯视或仰视时可改变高度；A/D 左右平移，按住 Shift 加速。
@@ -124,7 +126,7 @@ ThreeRT 用渐变天空近似 Blender 的 HDR 环境照明。导出中包含烘�
 
 ## 文档
 
-- [快速开始](docs/quick-start.md)：本地依赖检查，以及 Codex、Claude Code、Cursor 和 TRAE 的接入步骤。
+- [快速开始](docs/quick-start.md)：本地依赖检查，以及 Codex、Claude Code、Cursor、TRAE 和 Antigravity 的接入步骤。
 - [服务配置与部署](docs/operations.md)：本地运行、插件源、远程连接、配置和打包。
 - [场景 Skill](skills/blender-scene/SKILL.md)：场景工作流与工具使用。
 - [验证结果](docs/validation.md)：本版本已执行的检查。

@@ -16,11 +16,19 @@ export const retrospectiveSchema = z.object({
     evidenceFiles: z.array(z.string().min(1).max(500)).min(1).max(10),
   })).min(1).max(10),
 });
+export const visualChecklistItemSchema = z.object({
+  dimension: z.enum(["surface_character", "medium_space", "lighting_optics", "micro_dressing"]),
+  check: text,
+  defaultStage: z.enum(["geometry", "materials_base", "lighting_base", "appearance"]),
+  triggerTags: tags,
+});
+export type VisualChecklistItem = z.infer<typeof visualChecklistItemSchema>;
 export const proposalSchema = z.object({
-  key: z.string().regex(/^[a-z][a-z0-9-]{1,79}$/), kind: z.enum(["guidance", "blender_function", "check", "spatial_score"]),
+  key: z.string().regex(/^[a-z][a-z0-9-]{1,79}$/), kind: z.enum(["guidance", "blender_function", "check", "spatial_score", "visual_checklist"]),
   title: z.string().trim().min(1).max(200), tags, applicability: text,
   limitations: z.array(text).min(1).max(20), instructions: text,
   sourceLessonIds: z.array(z.string().min(1)).min(1).max(20),
+  checklistItems: z.array(visualChecklistItemSchema).min(1).max(20).optional(),
   code: z.string().trim().min(1).max(60000).optional(),
   fixtures: z.array(z.object({ name: z.string().trim().min(1).max(100),
     role: z.enum(["positive", "counterexample"]), code: z.string().trim().min(1).max(30000) })).max(10).default([]),
@@ -121,9 +129,13 @@ export class ExperienceLibrary {
     const input = proposalSchema.parse(raw);
     if (new Set(input.sourceLessonIds).size !== input.sourceLessonIds.length ||
       new Set(input.fixtures.map(f => f.name)).size !== input.fixtures.length) throw new Error("Source lessons and fixture names must be distinct.");
-    if (input.kind === "guidance" ? input.code || input.fixtures.length : !input.code ||
+    const hostOnly = input.kind === "guidance" || input.kind === "visual_checklist";
+    if (input.kind === "visual_checklist" && !input.checklistItems?.length) {
+      throw new Error("visual_checklist skills require at least one checklistItem mapped to a 4D visual dimension.");
+    }
+    if (hostOnly ? input.code || input.fixtures.length : !input.code ||
       !input.fixtures.some(f => f.role === "positive") || !input.fixtures.some(f => f.role === "counterexample")) {
-      throw new Error("Guidance uses host case review; executable skills require code and positive/counterexample unittest fixtures.");
+      throw new Error("Guidance and visual_checklist use host case review; executable skills require code and positive/counterexample unittest fixtures.");
     }
     // Repeating an identical proposal is idempotent; revisions always get a new immutable version.
     const digest = hash(JSON.stringify(input));
@@ -169,6 +181,9 @@ export class ExperienceLibrary {
         !input.some(r => r.applies) || !input.some(r => !r.applies))) {
       throw new Error("Guidance needs host review across distinct scenes, including an applicable case and a counterexample.");
     }
+    if (candidate.kind === "visual_checklist" && !input.some(r => r.applies)) {
+      throw new Error("visual_checklist needs host review confirming at least one applicable lesson.");
+    }
     return input;
   }
   validate(id: string, expectedHash: string, replays: Replay[], results: FixtureResult[], blenderVersion?: string, error?: string,
@@ -178,13 +193,14 @@ export class ExperienceLibrary {
     this.checkReplays(candidate, replays);
     results = z.array(z.object({ name: z.string(), testsRun: z.number().int().nonnegative(), passed: z.boolean(),
       errors: z.array(z.string()) })).parse(results);
-    const fixturesPassed = candidate.kind === "guidance" || candidate.fixtures.length === results.length &&
+    const hostOnly = candidate.kind === "guidance" || candidate.kind === "visual_checklist";
+    const fixturesPassed = hostOnly || candidate.fixtures.length === results.length &&
       candidate.fixtures.every(f => results.some(r => r.name === f.name && r.passed && r.testsRun > 0));
     const expectedRegressions = this.regressionFixtures(candidate);
     const regressionsPassed = expectedRegressions.length === regressions.length &&
       expectedRegressions.every(f => regressions.some(r => r.name === f.name && r.passed && r.testsRun > 0));
     const validation: Validation = { id: `validation_${randomUUID()}`, candidateId: id, candidateHash: expectedHash,
-      mode: candidate.kind === "guidance" ? "host-review" : "blender-tests",
+      mode: hostOnly ? "host-review" : "blender-tests",
       passed: !error && replays.every(r => r.passed) && fixturesPassed && regressionsPassed, replays, fixtures: results,
       ...(candidate.kind === "spatial_score" ? { regressions } : {}),
       ...(blenderVersion ? { blenderVersion } : {}), ...(error ? { error } : {}), createdAt: new Date().toISOString() };
@@ -236,12 +252,26 @@ export class ExperienceLibrary {
     return Object.values(this.data.cases).filter(c => !this.data.retrospectives.some(r => r.source.fingerprint === c.fingerprint))
       .map(c => ({ id: c.id, fingerprint: c.fingerprint, sceneId: c.sceneId, iteration: c.iteration })).slice(-10);
   }
+  recallChecklists(query: string) {
+    const found = this.search(query, false);
+    return found.skills
+      .filter(s => s.kind === "visual_checklist" && s.checklistItems?.length)
+      .map(s => ({
+        skillId: s.id,
+        skillKey: s.key,
+        title: s.title,
+        score: s.score,
+        items: structuredClone(s.checklistItems!),
+      }));
+  }
   context(sceneId: string, query: string) {
     const found = this.search(query), source = Object.values(this.data.cases).filter(c => c.sceneId === sceneId).at(-1);
     const { reviews: _, ...brief } = source ?? { reviews: [] };
+    const recalledChecklists = this.recallChecklists(query);
     return { case: source ? structuredClone(brief) : null,
       retrospectiveDue: !!source && !this.data.retrospectives.some(r => r.source.fingerprint === source.fingerprint),
       batchDue: found.batchDue, pendingCases: found.pendingCases,
-      skills: found.skills.map(({ id, hash, title, kind, applicability }) => ({ id, hash, title, kind, applicability })) };
+      skills: found.skills.map(({ id, hash, title, kind, applicability }) => ({ id, hash, title, kind, applicability })),
+      ...(recalledChecklists.length ? { recalledChecklists } : {}) };
   }
 }

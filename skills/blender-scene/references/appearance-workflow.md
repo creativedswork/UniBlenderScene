@@ -18,9 +18,13 @@ Geometry and composition precede this sequence. Each stage has an explicit
 1–8 round budget. Structural approval remains mandatory; appearance edits
 cannot change geometry, object placement or approved cameras.
 
-For a new reference-led appearance plan, map the defining visual effects from
+For a reference-backed coupled appearance plan (`materials_base`,
+`lighting_base`, `appearance`, `final`), `appearanceTargets` is required in
+`scene_plan` (at least one target; use at least two covering primary material
+regions and lighting/atmosphere when applicable) and must be preserved or
+updated after `scene_continue` replans. Map the defining visual effects from
 [scene interpretation](scene-interpretation.md#identify-the-relationships-that-define-the-look)
-to `appearanceTargets` in `scene_plan` before composition. Reuse their IDs.
+to `appearanceTargets` before composition and reuse their IDs.
 Each target names an existing appearance criterion, its paired `reference`,
 a normalized `targetBox` and a `protectedBox` for a related region that needs
 to retain the specified contrast, hue or readability. Write the pass condition
@@ -38,13 +42,51 @@ emission and which materials need refinement. Do not derive semantic masks
 from bright/dark pixels in a lit image.
 
 The service renders the same camera twice after each edit: intended scene
-lighting in `images=render` and neutral white illumination in
-`images=material_diagnostic`. Inspect both before `scene_review`; diagnostic
-inspection is bound to the current iteration and must be repeated after edits.
-The diagnostic changes lights/world/exposure only in memory and restores them;
-it preserves material slots and textures and does not save a new checkpoint.
-For small details, request appropriate render resolution or inspect local crops.
-A bright diagnostic alone does not establish reference likeness.
+lighting in `images=render` and radiometrically calibrated neutral white
+illumination (`Standard` view transform, compositing disabled, scale-invariant
+sun+ambient fill) in `images=material_diagnostic`. Inspect both before
+`scene_review`; diagnostic inspection is bound to the current iteration and must
+be repeated after edits. The diagnostic changes lights/world/color management
+only in memory and restores them; it preserves material slots and textures and
+does not save a new checkpoint. For small details, request appropriate render
+resolution or inspect local crops. A bright diagnostic alone does not establish
+reference likeness.
+
+During `materials_base`, `lighting_base`, `appearance` and `final`, inspect
+`referenceColorPriors` returned by `scene_get images=none` (whole/sky/mid/fg
+`p5/p50/p95`, warmth, contrast and target-vs-protected `deltaL`) before making
+the first material or lighting edit so initial values start close to the
+reference instead of blind guessing. During `appearance` and `final`, auxiliary
+paired cameras render at higher resolution (`960px` / up to `16–32` samples) and
+the service computes objective multi-dimensional residual metrics
+(`appearanceColorMetrics`): CIELAB `deltaE` across a 4×3 grid and
+top/mid/bottom bands, display luma percentiles (`p5/p50/p90/p95/p99`),
+dynamic-range `contrastRatio`, highlight coverage (`deltaHighlightFrac`),
+saturation delta, 8×6 patch luminance SSIM (`patchSsimMean`), and local
+detail-gradient ratio (`highFreqRatio`). Inspect `images=global_diff` (1:1
+side-by-side reference, render, and multi-channel residual heatmap with Top-3
+hotspots) during `lighting_base`, `appearance`, and `final` and report
+open-ended `perceptualGaps` with `rootLayer` (`plan_asset`, `macro_geometry`,
+`macro_composition`, `elastic_detail_medium`, `surface_material`, or
+`lighting_tone`), `affectedNodeIds` and `affectsCamera`. Severe residual
+mismatches cap effective `visualScore` and block automatic acceptance regardless
+of subjective score; when `workflowState.recommendedBackprop` points upstream,
+use `scene_plan_patch` or cross-stage `scene_revise` (within `backpropBudget`)
+rather than forcing downstream lights/materials to compensate for geometry or
+planning defects.
+
+For rapid lookdev during intermediate `lighting_base` and `appearance` rounds,
+pass `renderScope: "primary_only"` on `scene_edit` to skip auxiliary cameras;
+stage acceptance automatically requires a full `all_views` regression render.
+When `perceptualGaps` attributes a `blocker` or `major` gap to
+`elastic_detail_medium` (missing airborne/medium effects or micro-dressing
+defects) within the scene's bounded elastic budget (`elasticCorrectionBudget`),
+the next `appearance` edit unlocks only `volume_effect` and `detail_dressing`
+nodes while keeping all `subject`, `architecture`, `terrain`, `CAMERA`, and
+landmark geometry strictly frozen and re-measuring frozen `referenceChecks`.
+Resolved global correction gaps surface in `learning.suggestedRetrospectiveGaps`
+for promotion into `visual_checklist` long-term memory skills via
+`scene_experience` and `scene_skill_propose`.
 
 Freeze explicit `scope: "global"` criteria for observable scene-wide goals:
 coverage across visible depth layers, focal contrast, shadow readability,
@@ -87,6 +129,8 @@ evidence would resolve it. New renders require fresh evidence.
 
 If a global goal fails, identify the affected regions and material/light
 dependency, correct them together, then repeat the full-view check. Compare
-candidate renders under consistent camera and frame settings using appearance
-search when useful. Keep baseline if no candidate improves it; review any
-selected candidate as a regular edit.
+2–3 candidate renders under consistent camera and frame settings using
+`scene_appearance_search` (which reports per-candidate `colorMetrics` against
+the paired reference) instead of blind single-line parameter guessing. Keep
+baseline if no candidate improves it; review any selected candidate as a regular
+edit.
