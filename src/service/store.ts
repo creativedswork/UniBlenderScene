@@ -104,7 +104,7 @@ export type Presentation = {
   source: "current" | "checkpoint" | "best"; iteration: number;
   contentIteration?: number; revisionId?: string;
 };
-export type RevisionTargetPhase = "geometry" | "composition" | "materials_base" | "lighting_base" | "appearance";
+export type RevisionTargetPhase = "geometry" | "composition" | "materials_base" | "lighting_base" | "appearance" | "final";
 export type RevisionRequest = {
   targetPhase: RevisionTargetPhase; additionalBudget: number; feedback: string; scopeNodeIds: string[];
   allowCameraEdit?: boolean; sourceGapIds?: string[];
@@ -709,7 +709,9 @@ export class SceneStore {
     const pendingDecision = latest && issues?.length && allowance ? {
       reviewId: latest.inspectionId ?? String(latest.iteration), reviewedIteration: latest.iteration,
       nextPhase: revision
-        ? (isAppearanceStage(revision.request.targetPhase) ? (revision.returnPhase ?? "final") : "composition" as const)
+        ? (revision.request.targetPhase === "final"
+          ? "delivery" as const
+          : isAppearanceStage(revision.request.targetPhase) ? (revision.returnPhase ?? "final") : "composition" as const)
         : scene.plan?.workflow?.stages[(scene.workflowIndex ?? 0) + 1]?.name ?? "delivery" as const,
       issues, checkpointIssues: scene.best ? reviewIssues(scene.best, threshold, scene.plan, isUnpairedChildHolon) : issues, nextAction: latest.nextAction,
       remainingRounds: Math.max(0, allowance.limit - allowance.spent), scopedRevisionRequired: scene.compositionRevalidation === true,
@@ -880,7 +882,7 @@ export class SceneStore {
       throw new Error("Revision needs feedback, a requestId and an explicit 1-8 additional round budget.");
     }
     const targetIndex = scene.plan.workflow.stages.findIndex((stage) => stage.name === request.targetPhase);
-    const validTargets: RevisionTargetPhase[] = ["geometry", "composition", "materials_base", "lighting_base", "appearance"];
+    const validTargets: RevisionTargetPhase[] = ["geometry", "composition", "materials_base", "lighting_base", "appearance", "final"];
     if (targetIndex < 0 || targetIndex > (scene.workflowIndex ?? 0) || !validTargets.includes(request.targetPhase)) {
       throw new Error("Requested revision phase is unavailable.");
     }
@@ -946,7 +948,7 @@ export class SceneStore {
     scene.currentContentIteration = originalContent;
     scene.workflowIndex = targetIndex;
     if (isCrossStageBackprop) scene.backpropHops = (scene.backpropHops ?? 0) + 1;
-    if (!isAppearanceTarget) {
+    if (!isAppearanceTarget && request.targetPhase !== "final") {
       scene.compositionApproved = false;
     } else if (request.targetPhase === "appearance") {
       const latestGaps = (scene.reviews.at(-1)?.perceptualGaps ?? []);
@@ -2815,7 +2817,7 @@ bpy.data.images.remove(_reference)
             .filter((n) => n.sceneRole === "volume_effect" || n.sceneRole === "detail_dressing")
             .map((n) => n.id)
         : undefined;
-      const [beforeGuard, afterGuard] = factorGuardCode(activeStage, scene.compositionApproved, revision && !isAppearanceStage(activeStage) ? {
+      const [beforeGuard, afterGuard] = factorGuardCode(activeStage, scene.compositionApproved, revision && !isAppearanceStage(activeStage) && activeStage !== "final" ? {
         nodeIds: (scene.plan?.graph ?? []).filter(node => {
           let current: SceneNode | undefined = node;
           while (current) {
@@ -3556,7 +3558,7 @@ bpy.ops.wm.open_mainfile(filepath=${py(current)})`, scene.id);
       (!workflowStage && attempts >= 5 && !scene.extended);
     const autonomousSubscene = Boolean(scene.parentSceneId) && scene.autonomousComposition === true;
     if (revision && accepted) {
-      this.finishRevision(scene, revision);
+      this.finishRevision(scene, revision, true);
     } else if (workflowStage) {
       if (!better) this.restoreBest(scene);
       if (accepted) {
@@ -3566,6 +3568,7 @@ bpy.ops.wm.open_mainfile(filepath=${py(current)})`, scene.id);
             delete scene.pendingReturnPhase;
             scene.compositionApproved = true;
             const returnIdx = scene.plan.workflow!.stages.findIndex((s) => s.name === returnTarget);
+            this.ensureReturnStageAllowance(scene, returnTarget);
             this.advanceWorkflow(scene, returnIdx >= 0 ? returnIdx : (scene.workflowIndex ?? 0) + 1);
           } else {
             scene.remainingGaps = [];
@@ -3643,7 +3646,7 @@ bpy.ops.wm.open_mainfile(filepath=${py(current)})`, scene.id);
     return hasUnshadedScopedMesh ? "materials_base" : desiredReturn;
   }
 
-  private finishRevision(scene: Scene, revision: Revision): void {
+  private finishRevision(scene: Scene, revision: Revision, accepted = false): void {
     revision.status = "closed";
     revision.remainingGaps = scene.best ? reviewGaps(scene.best, scene.plan) : [];
     const checkpoint = revision.archive;
@@ -3679,6 +3682,19 @@ bpy.ops.wm.open_mainfile(filepath=${py(current)})`, scene.id);
       scene.currentContentIteration = revision.baselineContentIteration;
     }
 
+    if (revision.request.targetPhase === "final") {
+      delete scene.activeRevisionId;
+      delete scene.confirmationRevisionId;
+      delete scene.compositionRevalidation;
+      delete scene.pendingReturnPhase;
+      delete scene.remainingGaps;
+      scene.stage = accepted ? "completed" : "best_effort";
+      if (rolledBackOnRegression && revision.regressionWarning) {
+        scene.reviewFeedback = `Backprop revision rolled back due to global regression (${revision.regressionWarning.reasons.join("; ")}). Previous best checkpoint restored.`;
+      }
+      return;
+    }
+
     if (isAppearanceStage(revision.request.targetPhase)) {
       const returnPhase = revision.returnPhase ?? "final";
       const returnIdx = scene.plan!.workflow!.stages.findIndex((stage) => stage.name === returnPhase);
@@ -3686,6 +3702,7 @@ bpy.ops.wm.open_mainfile(filepath=${py(current)})`, scene.id);
       delete scene.confirmationRevisionId;
       delete scene.compositionRevalidation;
       delete scene.pendingReturnPhase;
+      this.ensureReturnStageAllowance(scene, returnPhase);
       this.advanceWorkflow(scene, returnIdx >= 0 ? returnIdx : (scene.workflowIndex ?? 0) + 1);
       if (rolledBackOnRegression && revision.regressionWarning) {
         scene.reviewFeedback = `Backprop revision rolled back due to global regression (${revision.regressionWarning.reasons.join("; ")}). Previous best checkpoint restored.`;
@@ -3731,6 +3748,19 @@ ${this.referenceMeasurementCode(scene, render)}`, scene.id);
       this.recordSpatialInspection(scene);
       scene.stage = "review";
     });
+  }
+
+  private ensureReturnStageAllowance(scene: Scene, phase: StageName | undefined): void {
+    if (!phase || !scene.plan?.workflow) return;
+    scene.stageAllowances ??= this.observedAllowances(scene);
+    const allowance = scene.stageAllowances[phase];
+    if (!allowance) return;
+    if (allowance.spent === null) {
+      scene.stageAllowances[phase] = { budget: 1, spent: 0, source: "legacy-window", openedAtIteration: scene.iteration };
+    } else if (allowance.spent >= allowance.budget) {
+      // Returning from an authorized upstream revision needs at least one verification round so the stage cannot deadlock.
+      allowance.budget = allowance.spent + 1;
+    }
   }
 
   private advanceWorkflow(scene: Scene, targetIndex = (scene.workflowIndex ?? 0) + 1): void {
@@ -3960,13 +3990,14 @@ result = {"reviewViews": 5}
       scene.reviewFeedback = `${feedback}\nAdditional edits require an explicitly authorized scene_revise grant; rejection does not refill a stage budget.`;
     }
     if (approved) {
-      if (revision) this.finishRevision(scene, revision);
+      if (revision) this.finishRevision(scene, revision, false);
       else if (phase === "final") scene.stage = "best_effort";
       else if (phase === "composition" && scene.pendingReturnPhase) {
         const returnTarget = this.resolveStructuralReturnPhase(scene, scene.pendingReturnPhase);
         delete scene.pendingReturnPhase;
         scene.compositionApproved = true;
         const returnIdx = scene.plan.workflow.stages.findIndex((s) => s.name === returnTarget);
+        this.ensureReturnStageAllowance(scene, returnTarget);
         this.advanceWorkflow(scene, returnIdx >= 0 ? returnIdx : (scene.workflowIndex ?? 0) + 1);
       } else {
         if (phase === "composition") scene.compositionApproved = true;

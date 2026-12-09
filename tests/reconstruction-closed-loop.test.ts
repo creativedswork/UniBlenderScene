@@ -679,10 +679,370 @@ test("MCP closed loop: plan_overlay gate, asset_preflight, cross-stage scene_rev
     assert.equal(hop4.isError, true, "4th cross-stage backprop hop must be blocked by maxBackpropHops=3");
     assert.match(JSON.stringify(hop4.content), /hop limit reached/i);
 
+    // 12. Returning from an appearance revision to an already-exhausted FINAL stage must grant +1 verification round
+    //     (preventing edit-budget deadlock), and same-stage scene_revise(targetPhase="final") must also recover exhausted final scenes!
+    // Exhaust final's initial 2/2 budget first.
+    const fEdit2 = await runEdit();
+    await call("scene_get", { sceneId, images: "render" });
+    await call("scene_get", { sceneId, images: "global_diff" });
+    await call("scene_get", { sceneId, images: "alignment" });
+    await call("scene_get", { sceneId, images: "material_diagnostic" });
+    const fRevExhaust = await call("scene_review", {
+      sceneId, iteration: fEdit2.iteration, inspectionId: fEdit2.inspection.id,
+      nodeChecklist: [
+        { nodeId: "hero_tower", passed: true, evidence: "OK" },
+        { nodeId: "ground", passed: true, evidence: "OK" },
+        { nodeId: "extra_beacon", passed: true, evidence: "OK" },
+      ],
+      criteria: [
+        { id: "c_geom", passed: true, evidence: "OK" },
+        { id: "c_comp", passed: true, evidence: "OK" },
+        { id: "c_mat", passed: true, evidence: "OK" },
+        { id: "c_light", passed: false, evidence: "Minor tone tweak requested" },
+      ],
+      referenceEvidence: [{ reference: "reference", matches: false, observation: "Needs polish" }],
+      referenceAlignment: [
+        { id: "anc_tower", renderBox: [0.18, 0.25, 0.48, 0.72], evidence: "OK" },
+        { id: "anc_ground", renderBox: [0.0, 0.67, 1.0, 1.0], evidence: "OK" },
+      ],
+      observations: [
+        { criterionId: "c_geom", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+        { criterionId: "c_comp", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+        { criterionId: "c_mat", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+        { criterionId: "c_light", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S", reason: "R", correction: "C", acceptance: "Acc" },
+      ],
+      visualScore: 78, regressions: [], repairable: true, nextAction: "Polish final tone",
+    });
+    assert.equal(fRevExhaust.isError, undefined, JSON.stringify(fRevExhaust.content));
+    const exhaustedFinalMeta = fRevExhaust.structuredContent as any;
+    assert.equal(exhaustedFinalMeta.workflowState.phase, "final");
+    assert.equal(exhaustedFinalMeta.workflowState.status, "awaiting_review");
+    assert.equal(exhaustedFinalMeta.stageAllowances.final.spent, exhaustedFinalMeta.stageAllowances.final.budget);
+
+    // Same-stage scene_revise(targetPhase="final") must work even at maxBackpropHops=3 without consuming a hop or clearing compositionApproved.
+    const revFinal = await call("scene_revise", {
+      sceneId,
+      targetPhase: "final",
+      additionalBudget: 1,
+      feedback: "Grant 1 final verification round to deliver",
+      scopeNodeIds: [],
+      expectedIteration: exhaustedFinalMeta.iteration,
+      expectedPhase: "final",
+      expectedStatus: "awaiting_review",
+      expectedUpdatedAt: exhaustedFinalMeta.updatedAt,
+      requestId: "final-verification-grant-1",
+    });
+    assert.equal(revFinal.isError, undefined, JSON.stringify(revFinal.content));
+    const revFinalState = revFinal.structuredContent as any;
+    assert.equal(revFinalState.workflowState.phase, "final");
+    assert.equal(revFinalState.workflowState.status, "edit");
+    assert.equal(revFinalState.workflowState.compositionApproved, true);
+    assert.equal(revFinalState.backpropHops, 3, "Same-stage final revision must not consume a cross-stage backprop hop");
+
+    // Verify factorGuardCode does NOT treat a final revision as a scoped structural revision.
+    const [finalRevBefore, finalRevAfter] = factorGuardCode("final", true, { nodeIds: [], graphObjects: [] });
+    assert.doesNotMatch(finalRevBefore, /Revision scope violation/);
+    assert.doesNotMatch(finalRevAfter, /Revision scope violation/);
+
+    // Complete the final revision via edit + passing review -> lands cleanly in completed / delivery!
+    const fEdit3 = await runEdit();
+    await call("scene_get", { sceneId, images: "render" });
+    await call("scene_get", { sceneId, images: "global_diff" });
+    await call("scene_get", { sceneId, images: "alignment" });
+    await call("scene_get", { sceneId, images: "material_diagnostic" });
+    const evF3 = await call("scene_appearance_evidence", { sceneId, inspectionId: fEdit3.inspection.id, targetId: "t_tower" });
+    assert.equal(evF3.isError, undefined, JSON.stringify(evF3.content));
+    await store.settled();
+    const f3AfterEv = (await call("scene_get", { sceneId, images: "appearance_evidence" })).structuredContent as any;
+    const f3EvId = f3AfterEv.inspection.appearanceEvidence.find((e: any) => e.targetId === "t_tower").id;
+    const fRevDone = await call("scene_review", {
+      sceneId, iteration: fEdit3.iteration, inspectionId: fEdit3.inspection.id,
+      nodeChecklist: [
+        { nodeId: "hero_tower", passed: true, evidence: "OK" },
+        { nodeId: "ground", passed: true, evidence: "OK" },
+        { nodeId: "extra_beacon", passed: true, evidence: "OK" },
+      ],
+      criteria: [
+        { id: "c_geom", passed: true, evidence: "OK" },
+        { id: "c_comp", passed: true, evidence: "OK" },
+        { id: "c_mat", passed: true, evidence: "OK" },
+        { id: "c_light", passed: true, evidence: "OK" },
+      ],
+      appearanceFindings: [{ targetId: "t_tower", evidenceId: f3EvId, targetPassed: true, protectedPassed: true }],
+      referenceEvidence: [{ reference: "reference", matches: true, observation: "Delivered" }],
+      referenceAlignment: [
+        { id: "anc_tower", renderBox: [0.18, 0.25, 0.48, 0.72], evidence: "OK" },
+        { id: "anc_ground", renderBox: [0.0, 0.67, 1.0, 1.0], evidence: "OK" },
+      ],
+      observations: [
+        { criterionId: "c_geom", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+        { criterionId: "c_comp", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+        { criterionId: "c_mat", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+        { criterionId: "c_light", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+      ],
+      visualScore: 95, regressions: [], repairable: false, nextAction: "Export delivery",
+    });
+    assert.equal(fRevDone.isError, undefined, JSON.stringify(fRevDone.content));
+    const delivered = fRevDone.structuredContent as any;
+    assert.equal(delivered.workflowState.status, "completed");
+    assert.equal(delivered.workflowState.presentation.purpose, "delivery");
+    assert.equal(delivered.activeRevision, undefined);
+
     await client.close();
   } finally {
     if (prevRoots === undefined) delete process.env.LOCAL_REFERENCE_ROOTS;
     else process.env.LOCAL_REFERENCE_ROOTS = prevRoots;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Returning from appearance backprop to an exhausted final stage grants 1 verification round instead of deadlocking", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "uni-blender-return-allowance-"));
+  try {
+    const refPath = join(dir, "ref.png");
+    writeFileSync(refPath, makeStructuredReferencePng(160, 120));
+    const prevRoots = process.env.LOCAL_REFERENCE_ROOTS;
+    process.env.LOCAL_REFERENCE_ROOTS = dir;
+    try {
+      const store = new SceneStore(dir, new MockClosedLoopBlender());
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const mcp = createMcpServer(store, "http://127.0.0.1:4312");
+      const client = new Client({ name: "test-client", version: "1.0.0" });
+      await Promise.all([mcp.connect(serverTransport), client.connect(clientTransport)]);
+      const call = async (name: string, args: Record<string, unknown>) =>
+        await client.callTool({ name, arguments: args }) as { isError?: boolean; content: unknown; structuredContent?: Record<string, unknown> };
+
+      const created = await call("scene_create", {
+        prompt: "Minimal scene",
+        reference: { local_path: refPath },
+      });
+      assert.equal(created.isError, undefined, JSON.stringify(created.content));
+      const sceneId = (created.structuredContent as any).id as string;
+      await store.settled();
+      const plan: Plan = {
+        summary: "Minimal workflow test",
+        referenceMode: "reconstruction",
+        referenceConsistency: "primary_anchored",
+        visualThreshold: 80,
+        criteria: [
+          { id: "c_g", scope: "global", severity: "blocker", description: "Geometry" },
+          { id: "c_c", scope: "global", severity: "blocker", description: "Composition" },
+          { id: "c_m", scope: "global", severity: "blocker", description: "Materials" },
+          { id: "c_l", scope: "global", severity: "blocker", description: "Lighting" },
+          { id: "c_a", scope: "global", severity: "blocker", description: "Appearance" },
+        ],
+        workflow: {
+          stages: [
+            { name: "geometry", criterionIds: ["c_g"], budget: 1 },
+            { name: "composition", criterionIds: ["c_c"], budget: 1 },
+            { name: "materials_base", criterionIds: ["c_m"], budget: 1 },
+            { name: "lighting_base", criterionIds: ["c_l"], budget: 1 },
+            { name: "appearance", criterionIds: ["c_a"], budget: 1 },
+            { name: "final", criterionIds: ["c_g", "c_c", "c_m", "c_l", "c_a"], budget: 1 },
+          ],
+          compositionApproval: true,
+        },
+        graph: [
+          { id: "scene_root", label: "Root", kind: "group", parentId: null, blenderObjectNames: [], description: "Root", relations: [] },
+          { id: "hero_tower", label: "Tower", kind: "object", parentId: "scene_root", blenderObjectNames: ["Hero_Tower"], description: "Tower", sceneRole: "architecture", relations: [] },
+          { id: "ground", label: "Ground", kind: "object", parentId: "scene_root", blenderObjectNames: ["Ground_Plane"], description: "Ground", sceneRole: "terrain", relations: [] },
+        ],
+        assets: [
+          { nodeId: "hero_tower", kind: "procedural_architecture", reason: "Procedural tower" },
+          { nodeId: "ground", kind: "structure", reason: "Ground" },
+        ],
+        referenceAnchors: [
+          { id: "anc_tower", description: "Tower", targetBox: [0.18, 0.25, 0.48, 0.72] },
+          { id: "anc_ground", description: "Ground", targetBox: [0.0, 0.67, 1.0, 1.0] },
+        ],
+        referenceChecks: [
+          { id: "chk_tower", reference: "reference", nodeId: "hero_tower", kind: "box", targetBox: [0.18, 0.25, 0.48, 0.72], tolerance: 0.08 },
+        ],
+        appearanceTargets: [
+          { id: "t_tower", criterionId: "c_a", reference: "reference", targetBox: [0.18, 0.35, 0.48, 0.65], protectedBox: [0.05, 0.02, 0.6, 0.28] },
+        ],
+        steps: ["Build"],
+      };
+      const planRes = await call("scene_plan", { sceneId, ...plan });
+      assert.equal(planRes.isError, undefined, JSON.stringify(planRes.content));
+      await call("scene_get", { sceneId, images: "plan_overlay" });
+      await call("scene_plan_review", {
+        sceneId,
+        checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "OK" })),
+        referenceEvidence: [{ reference: "reference", observation: "OK" }],
+      });
+
+      const runEdit = async () => {
+        const res = await call("scene_edit", { sceneId, code: "# noop", notes: "edit" });
+        assert.equal(res.isError, undefined, JSON.stringify(res.content));
+        await store.settled();
+        return (await call("scene_get", { sceneId, images: "none" })).structuredContent as any;
+      };
+
+      const anchors = [
+        { id: "anc_tower", renderBox: [0.18, 0.25, 0.48, 0.72], evidence: "OK" },
+        { id: "anc_ground", renderBox: [0.0, 0.67, 1.0, 1.0], evidence: "OK" },
+      ];
+
+      // Pass geometry -> composition -> user approval -> pass appearance -> enter final
+      const g = await runEdit();
+      await call("scene_get", { sceneId, images: "local_crops" });
+      await call("scene_review", {
+        sceneId, iteration: g.iteration, inspectionId: g.inspection.id,
+        criteria: [{ id: "c_g", passed: true, evidence: "OK" }],
+        referenceEvidence: [{ reference: "reference", matches: true, observation: "OK" }],
+        observations: [{ criterionId: "c_g", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" }],
+        visualScore: 90, regressions: [], repairable: false, nextAction: "Next",
+      });
+      const c = await runEdit();
+      await call("scene_get", { sceneId, images: "alignment" });
+      await call("scene_review", {
+        sceneId, iteration: c.iteration, inspectionId: c.inspection.id,
+        criteria: [{ id: "c_c", passed: true, evidence: "OK" }],
+        referenceEvidence: [{ reference: "reference", matches: true, observation: "OK" }],
+        referenceAlignment: anchors,
+        observations: [{ criterionId: "c_c", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" }],
+        visualScore: 90, regressions: [], repairable: false, nextAction: "Approve",
+      });
+      await store.settled();
+      await call("scene_review_decision", { sceneId, approved: true });
+      for (const stageIdx of [0, 1, 2]) {
+        const st = await runEdit();
+        await call("scene_get", { sceneId, images: "render" });
+        await call("scene_get", { sceneId, images: "global_diff" });
+        await call("scene_get", { sceneId, images: "material_diagnostic" });
+        const expIds: string[] = st.expectedCriterionIds;
+        let appearanceFindings: unknown[] | undefined;
+        if (stageIdx === 2 || expIds.includes("c_a")) {
+          await call("scene_appearance_evidence", { sceneId, inspectionId: st.inspection.id, targetId: "t_tower" });
+          await store.settled();
+          const evRes = (await call("scene_get", { sceneId, images: "appearance_evidence" })).structuredContent as any;
+          appearanceFindings = [{ targetId: "t_tower", evidenceId: evRes.inspection.appearanceEvidence[0].id, targetPassed: true, protectedPassed: true }];
+        }
+        const rv = await call("scene_review", {
+          sceneId, iteration: st.iteration, inspectionId: st.inspection.id,
+          criteria: expIds.map((id) => ({ id, passed: true, evidence: "OK" })),
+          ...(appearanceFindings ? { appearanceFindings } : {}),
+          referenceEvidence: [{ reference: "reference", matches: true, observation: "OK" }],
+          observations: expIds.map((id) => ({ criterionId: id, nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" })),
+          visualScore: 90, regressions: [], repairable: false, nextAction: "Next",
+        });
+        assert.equal(rv.isError, undefined, JSON.stringify(rv.content));
+      }
+
+      // Exhaust final's 1/1 budget with a failed review -> awaiting_review!
+      const f1 = await runEdit();
+      await call("scene_get", { sceneId, images: "render" });
+      await call("scene_get", { sceneId, images: "global_diff" });
+      await call("scene_get", { sceneId, images: "alignment" });
+      await call("scene_get", { sceneId, images: "material_diagnostic" });
+      const f1Rev = await call("scene_review", {
+        sceneId, iteration: f1.iteration, inspectionId: f1.inspection.id,
+        criteria: [
+          { id: "c_g", passed: true, evidence: "OK" },
+          { id: "c_c", passed: true, evidence: "OK" },
+          { id: "c_m", passed: true, evidence: "OK" },
+          { id: "c_l", passed: true, evidence: "OK" },
+          { id: "c_a", passed: false, evidence: "Needs appearance tweak" },
+        ],
+        referenceEvidence: [{ reference: "reference", matches: false, observation: "Tweak" }],
+        referenceAlignment: anchors,
+        observations: [
+          { criterionId: "c_g", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+          { criterionId: "c_c", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+          { criterionId: "c_m", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+          { criterionId: "c_l", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+          { criterionId: "c_a", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S", reason: "R", correction: "C", acceptance: "Acc" },
+        ],
+        visualScore: 70, regressions: [], repairable: true, nextAction: "Revise appearance",
+      });
+      const f1Meta = f1Rev.structuredContent as any;
+      assert.equal(f1Meta.workflowState.phase, "final");
+      assert.equal(f1Meta.workflowState.status, "awaiting_review");
+      assert.equal(f1Meta.stageAllowances.final.spent, 1);
+      assert.equal(f1Meta.stageAllowances.final.budget, 1);
+
+      // Reopen appearance from exhausted final, finish appearance via acceptGaps -> returns to final with +1 verification round!
+      const revApp = await call("scene_revise", {
+        sceneId,
+        targetPhase: "appearance",
+        additionalBudget: 1,
+        feedback: "Refine rain and mist",
+        scopeNodeIds: [],
+        expectedIteration: f1Meta.iteration,
+        expectedPhase: "final",
+        expectedStatus: "awaiting_review",
+        expectedUpdatedAt: f1Meta.updatedAt,
+        requestId: "backprop-app-exhausted-final",
+      });
+      assert.equal(revApp.isError, undefined, JSON.stringify(revApp.content));
+      const a2 = await runEdit();
+      await call("scene_get", { sceneId, images: "render" });
+      await call("scene_get", { sceneId, images: "global_diff" });
+      await call("scene_get", { sceneId, images: "material_diagnostic" });
+      const a2Exp: string[] = a2.expectedCriterionIds;
+      const a2Rev = await call("scene_review", {
+        sceneId, iteration: a2.iteration, inspectionId: a2.inspection.id,
+        criteria: a2Exp.map((id) => ({ id, passed: id !== "c_a", evidence: id === "c_a" ? "Minor color drift" : "OK" })),
+        referenceEvidence: [{ reference: "reference", matches: true, observation: "Looks good" }],
+        observations: a2Exp.map((id) => ({
+          criterionId: id, nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S",
+          ...(id === "c_a" ? { reason: "R", correction: "C", acceptance: "Acc" } : {}),
+        })),
+        visualScore: 75, regressions: [], repairable: true, nextAction: "Accept and return to final",
+      });
+      assert.equal(a2Rev.isError, undefined, JSON.stringify(a2Rev.content));
+      const a2Decision = (a2Rev.structuredContent as any).workflowState.pendingDecision;
+      assert.ok(a2Decision, "Exhausted appearance revision should pause for decision");
+      const acceptedBack = await call("scene_review_decision", {
+        sceneId, approved: true, acceptGaps: true, reviewId: a2Decision.reviewId,
+      });
+      assert.equal(acceptedBack.isError, undefined, JSON.stringify(acceptedBack.content));
+      const backFinal = acceptedBack.structuredContent as any;
+      assert.equal(backFinal.workflowState.phase, "final");
+      assert.equal(backFinal.workflowState.status, "edit");
+      assert.equal(backFinal.stageAllowances.final.spent, 1);
+      assert.equal(backFinal.stageAllowances.final.budget, 2, "Returning to an exhausted final stage must grant 1 verification round");
+
+      // Confirm scene_edit in final now SUCCEEDS instead of deadlocking!
+      const f2 = await runEdit();
+      await call("scene_get", { sceneId, images: "render" });
+      await call("scene_get", { sceneId, images: "global_diff" });
+      await call("scene_get", { sceneId, images: "alignment" });
+      await call("scene_get", { sceneId, images: "material_diagnostic" });
+      await call("scene_appearance_evidence", { sceneId, inspectionId: f2.inspection.id, targetId: "t_tower" });
+      await store.settled();
+      const f2Ev = (await call("scene_get", { sceneId, images: "appearance_evidence" })).structuredContent as any;
+      const f2Pass = await call("scene_review", {
+        sceneId, iteration: f2.iteration, inspectionId: f2.inspection.id,
+        criteria: [
+          { id: "c_g", passed: true, evidence: "OK" },
+          { id: "c_c", passed: true, evidence: "OK" },
+          { id: "c_m", passed: true, evidence: "OK" },
+          { id: "c_l", passed: true, evidence: "OK" },
+          { id: "c_a", passed: true, evidence: "OK" },
+        ],
+        appearanceFindings: [{ targetId: "t_tower", evidenceId: f2Ev.inspection.appearanceEvidence[0].id, targetPassed: true, protectedPassed: true }],
+        referenceEvidence: [{ reference: "reference", matches: true, observation: "Perfect" }],
+        referenceAlignment: anchors,
+        observations: [
+          { criterionId: "c_g", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+          { criterionId: "c_c", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+          { criterionId: "c_m", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+          { criterionId: "c_l", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+          { criterionId: "c_a", nodeId: "hero_tower", referenceView: "reference", target: "T", actual: "A", evidence: "E", sceneEvidence: "S" },
+        ],
+        visualScore: 94, regressions: [], repairable: false, nextAction: "Export",
+      });
+      assert.equal(f2Pass.isError, undefined, JSON.stringify(f2Pass.content));
+      assert.equal((f2Pass.structuredContent as any).workflowState.status, "completed");
+      assert.equal((f2Pass.structuredContent as any).workflowState.presentation.purpose, "delivery");
+      await client.close();
+    } finally {
+      if (prevRoots === undefined) delete process.env.LOCAL_REFERENCE_ROOTS;
+      else process.env.LOCAL_REFERENCE_ROOTS = prevRoots;
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

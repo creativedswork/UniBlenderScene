@@ -711,10 +711,10 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   }));
   server.registerTool("scene_revise", {
     title: "Authorize a finite scoped or cross-stage revision",
-    description: "Reopen an earlier or current stage (geometry, composition, materials_base, lighting_base, or appearance) with an explicit 1-8 round grant. Supports cross-stage backpropagation from materials_base/lighting_base/appearance/final within maxBackpropHops while preserving returnPhase, baseline metrics regression guards, and unrelated materials/lights/objects. Pass allowCameraEdit=true only with targetPhase=composition when camera framing/lens needs correction. Supply exact state from scene_get images=none and a unique requestId.",
+    description: "Reopen an earlier or current stage (geometry, composition, materials_base, lighting_base, appearance, or final) with an explicit 1-8 round grant. Supports cross-stage backpropagation from materials_base/lighting_base/appearance/final within maxBackpropHops while preserving returnPhase, baseline metrics regression guards, and unrelated materials/lights/objects. Pass allowCameraEdit=true only with targetPhase=composition when camera framing/lens needs correction. Supply exact state from scene_get images=none and a unique requestId.",
     inputSchema: {
       ...idSchema,
-      targetPhase: z.enum(["geometry", "composition", "materials_base", "lighting_base", "appearance"]),
+      targetPhase: z.enum(["geometry", "composition", "materials_base", "lighting_base", "appearance", "final"]),
       additionalBudget: z.number().int().min(1).max(8),
       feedback: z.string().min(1).max(4000),
       scopeNodeIds: z.array(z.string().min(1).max(100)).max(100).default([]),

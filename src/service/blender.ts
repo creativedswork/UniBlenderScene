@@ -392,7 +392,7 @@ export function factorGuardCode(
   mutableElasticNodeIds?: string[],
   allowNewElasticNodes = false,
 ): [string, string] {
-  const structuralRevision = revisionScope && !isAppearanceStage(stage);
+  const structuralRevision = revisionScope && !isAppearanceStage(stage) && stage !== "final";
   const frozen = structuralRevision ? (stage === "composition" ? ["geometry"] : []) :
     stage === "composition" ? ["geometry", "materials", "lighting"] :
     stage === "materials_base" ? ["geometry", "placement", "lighting"] :
