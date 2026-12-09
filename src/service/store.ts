@@ -576,12 +576,13 @@ export class SceneStore {
     if (!phase || !scene.plan?.workflow) return undefined;
     if (!["materials_base", "lighting_base", "appearance", "final"].includes(phase)) return undefined;
     if (this.activeRevision(scene) || scene.pendingPlanPatch) return undefined;
-    const latest = scene.reviews.at(-1) ?? scene.best;
-    if (!latest || latest.phase !== phase) return undefined;
-    const isUnpairedChildHolon = Boolean(scene.parentSceneId) && !scene.substratePatch?.lockedCameraName;
-    const issues = reviewIssues(latest, scene.plan.visualThreshold, scene.plan, isUnpairedChildHolon);
-    const actionableGaps = (latest.perceptualGaps ?? []).filter((g) => g.severity === "blocker" || g.severity === "major");
-    if (!actionableGaps.length && !issues.length) return undefined;
+    const lastReview = scene.reviews.at(-1) ?? scene.best;
+    const latest = scene.stage !== "review" && lastReview?.phase === phase ? lastReview : undefined;
+    const measured = scene.stage === "review" && scene.inspection?.iteration === scene.iteration && scene.inspection.stage === phase
+      ? scene.inspection.summary.referenceMeasurements as ReferenceMeasurement[] | undefined
+      : latest?.referenceMeasurements;
+    const actionableGaps = (latest?.perceptualGaps ?? []).filter((g) => g.severity === "blocker" || g.severity === "major");
+    if (!actionableGaps.length && !measured?.some((m) => m.status === "failed")) return undefined;
 
     const remainingHops = Math.max(0, (scene.maxBackpropHops ?? 3) - (scene.backpropHops ?? 0));
     const stageNamesInPlan = new Set(scene.plan.workflow.stages.map((s) => s.name));
@@ -597,7 +598,7 @@ export class SceneStore {
           if (validNodeIds.has(nid)) ids.add(nid);
         }
       }
-      if (!ids.size) {
+      if (!ids.size && latest) {
         for (const m of failedReferenceMeasurements(latest, scene.plan)) {
           if (validNodeIds.has(m.nodeId)) ids.add(m.nodeId);
         }
@@ -648,6 +649,24 @@ export class SceneStore {
         remainingHops,
         reason: compGaps.map((g) => `${g.id}: ${g.observation}`).join("; "),
       };
+    }
+
+    if (stageNamesInPlan.has("geometry")) {
+      const failedShapes = (measured ?? []).filter((m) =>
+        m.status === "failed" && (m.kind === "box" || m.kind === "silhouette") &&
+        referenceMatchRequired(scene.plan, m.reference) && validNodeIds.has(m.nodeId));
+      if (failedShapes.length) {
+        return {
+          action: "revise",
+          targetPhase: "geometry",
+          rootLayer: "macro_geometry",
+          gapIds: [],
+          scopeNodeIds: [...new Set(failedShapes.map((m) => m.nodeId))],
+          remainingHops,
+          reason: failedShapes.map((m) => `${m.id} (${m.reference}): ${m.reason ??
+            `measured projection error ${m.maxError?.toFixed(3)} exceeds tolerance ${m.tolerance}`}`).join("; "),
+        };
+      }
     }
 
     const elasticGaps = actionableGaps.filter((g) => g.rootLayer === "elastic_detail_medium");
@@ -1075,7 +1094,7 @@ export class SceneStore {
         pairedReferences.length ? pairedReferences : references,
         candidatePlan.graph ?? [],
       );
-      candidatePlan.referenceChecks = applyConsistencyTolerances(frozenChecks, candidatePlan.referenceConsistency);
+      candidatePlan.referenceChecks = frozenChecks;
     }
 
     if (request.upsertReferenceInventory?.length) {
@@ -1329,16 +1348,16 @@ export class SceneStore {
     })));
   }
 
-  private activeReferenceChecks(scene: Scene): ReferenceCheck[] {
+  private activeReferenceChecks(scene: Scene, primaryOnly = false): ReferenceCheck[] {
     const phase = this.workflowState(scene).phase;
-    const raw = phase === "geometry" || phase === "composition" || phase === "final" || (phase === "appearance" && scene.elasticCorrectionActive)
+    const raw = phase === "geometry" || phase === "composition" || phase === "final" || phase === "appearance"
       ? scene.plan?.referenceChecks ?? []
       : [];
-    return applyConsistencyTolerances(raw, scene.plan?.referenceConsistency);
+    return applyConsistencyTolerances(primaryOnly ? raw.filter((check) => check.reference === "reference") : raw, scene.plan?.referenceConsistency);
   }
 
-  private referenceMeasurementCode(scene: Scene, render: string): string {
-    const checks = this.activeReferenceChecks(scene);
+  private referenceMeasurementCode(scene: Scene, render: string, primaryOnly = false): string {
+    const checks = this.activeReferenceChecks(scene, primaryOnly);
     const cameras = this.referenceCameras(scene);
     const views = this.referenceImages(scene).filter(image => checks.some(check => check.reference === image.assetName))
       .map(({ assetName }) => ({
@@ -1351,8 +1370,8 @@ export class SceneStore {
     return referenceChecksCode(checks, views, scene.plan?.graph ?? [], this.path(scene, "current.blend"));
   }
 
-  private readReferenceMeasurements(scene: Scene, summary: Record<string, unknown>): void {
-    const checks = this.activeReferenceChecks(scene);
+  private readReferenceMeasurements(scene: Scene, summary: Record<string, unknown>, primaryOnly = false): void {
+    const checks = this.activeReferenceChecks(scene, primaryOnly);
     if (!checks.length) return;
     summary.referenceMeasurements = measureReferenceChecks(checks, summary.referenceCaptures as ReferenceCapture[] | undefined);
     delete summary.referenceCaptures;
@@ -3083,7 +3102,7 @@ ${this.referencePngCacheSnippet(scene)}
 ${sceneSummaryCode(this.summaryOptionsForScene(scene))}
 ${holonSpec ? holonInspectionCode(holonSpec, scene.substratePatch?.patchObjectName ?? "Substrate_Reference_Patch") : ""}
 ${scoring ? spatialEvaluationCode(scoring) : ""}
-${this.referenceMeasurementCode(scene, render)}`, scene.id);
+${this.referenceMeasurementCode(scene, render, renderScope === "primary_only")}`, scene.id);
         scene.render = render;
         scene.lastRenderScope = renderScope;
         if (elasticActive) {
@@ -3093,7 +3112,7 @@ ${this.referenceMeasurementCode(scene, render)}`, scene.id);
         scene.renderMode = this.workflowState(scene).presentation.mode;
         scene.summary.relationChecks = checkRelations(scene.plan?.relations ?? [], scene.summary.relationBounds,
           (scene.summary.spatialEvaluation as { results: SpatialScore[] } | undefined)?.results);
-        this.readReferenceMeasurements(scene, scene.summary);
+        this.readReferenceMeasurements(scene, scene.summary, renderScope === "primary_only");
         const appearanceColorMetrics = this.readAppearanceColorMetrics(scene, render);
         if (appearanceColorMetrics.length) scene.summary.appearanceColorMetrics = appearanceColorMetrics;
         scene.inspection = { id: randomUUID(), iteration: scene.iteration, stage: activeStage ?? "scene", summary: scene.summary };
@@ -3456,7 +3475,7 @@ bpy.ops.wm.open_mainfile(filepath=${py(current)})`, scene.id);
       const render = input.referenceAlignment!.find((item) => item.id === anchor.id)!.renderBox;
       return anchor.targetBox.map((value, index) => Math.abs(value - render[index]!));
     })) : 0;
-    const checks = this.activeReferenceChecks(scene);
+    const checks = this.activeReferenceChecks(scene, scene.lastRenderScope === "primary_only" && workflowStage?.name === "appearance");
     const measured = scene.inspection.summary.referenceMeasurements as ReferenceMeasurement[] | undefined;
     const referenceMeasurements = checks.map(check =>
       measured?.find(item => item.id === check.id) ?? measureReferenceChecks([check])[0]!);

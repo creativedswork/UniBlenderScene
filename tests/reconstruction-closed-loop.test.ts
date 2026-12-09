@@ -67,6 +67,9 @@ function makeFakeGlb(): Buffer {
 }
 
 class MockClosedLoopBlender extends BlenderClient {
+  towerOccluded = false;
+  darkRender = false;
+
   override async execute(code: string): Promise<Record<string, unknown>> {
     // Handle asset preflight 4-view render
     const preflightTiles = [...new Set([...code.matchAll(/"([^"]+(?:front|side|back|iso)\.png)"/g)].map((m) => m[1]!))];
@@ -84,7 +87,7 @@ class MockClosedLoopBlender extends BlenderClient {
       };
     }
 
-    const renderPng = makeStructuredReferencePng(160, 120);
+    const renderPng = this.darkRender ? makeSolidPng(160, 120, [4, 4, 4]) : makeStructuredReferencePng(160, 120);
     for (const match of code.matchAll(/filepath\s*=\s*"([^"]+\.png)"/g)) {
       writeFileSync(match[1]!, renderPng);
     }
@@ -113,7 +116,7 @@ class MockClosedLoopBlender extends BlenderClient {
       referenceCaptures: [
         {
           id: "chk_tower",
-          actualBox: [0.18, 0.25, 0.48, 0.72],
+          actualBox: this.towerOccluded ? [0.18, 0.25, 0.48, 0.53] : [0.18, 0.25, 0.48, 0.72],
           iou: 0.86,
           pixelCount: 1200,
           overheadView: false,
@@ -204,7 +207,8 @@ test("MCP closed loop: plan_overlay gate, asset_preflight, cross-stage scene_rev
     const refPath = join(dir, "ref.png");
     writeFileSync(refPath, makeStructuredReferencePng(160, 120));
 
-    const store = new SceneStore(dir, new MockClosedLoopBlender());
+    const blender = new MockClosedLoopBlender();
+    const store = new SceneStore(dir, blender);
     const server = createMcpServer(store, "http://127.0.0.1:4199");
     const [ct, st] = InMemoryTransport.createLinkedPair();
     await server.connect(st);
@@ -392,8 +396,15 @@ test("MCP closed loop: plan_overlay gate, asset_preflight, cross-stage scene_rev
     });
     assert.equal(mRev.isError, undefined, JSON.stringify(mRev.content));
 
-    const passAppearanceStage = async (criteriaIds: string[]) => {
+    const reviewAppearanceStage = async (criteriaIds: string[], towerOccluded = false) => {
       const meta = await runEdit();
+      const recommendation = meta.workflowState.recommendedBackprop;
+      assert.equal(recommendation?.targetPhase, towerOccluded ? "geometry" : undefined);
+      if (towerOccluded) {
+        assert.deepEqual(recommendation.scopeNodeIds, ["hero_tower"]);
+        assert.equal(recommendation.allowCameraEdit, undefined);
+        assert.match(recommendation.reason, /chk_tower.*0\.190/);
+      }
       await call("scene_get", { sceneId, images: "material_diagnostic" });
       await call("scene_get", { sceneId, images: "render" });
       await call("scene_get", { sceneId, images: "global_diff" });
@@ -405,7 +416,9 @@ test("MCP closed loop: plan_overlay gate, asset_preflight, cross-stage scene_rev
       const rev = await call("scene_review", {
         sceneId, iteration: meta.iteration, inspectionId: meta.inspection.id,
         nodeChecklist: [
-          { nodeId: "hero_tower", passed: true, evidence: "OK" },
+          towerOccluded
+            ? { nodeId: "hero_tower", passed: false, evidence: "Visible tower box is too short", correction: "Expose the lower tower" }
+            : { nodeId: "hero_tower", passed: true, evidence: "OK" },
           { nodeId: "ground", passed: true, evidence: "OK" },
         ],
         criteria: criteriaIds.map((id) => ({ id, passed: true, evidence: "OK" })),
@@ -415,15 +428,25 @@ test("MCP closed loop: plan_overlay gate, asset_preflight, cross-stage scene_rev
         visualScore: 88, regressions: [], repairable: false, nextAction: "Next",
       });
       assert.equal(rev.isError, undefined, JSON.stringify(rev.content));
+      if (towerOccluded) {
+        assert.deepEqual((rev.structuredContent as any).workflowState.recommendedBackprop, recommendation);
+      }
     };
 
     // Lighting base -> Appearance -> Final
-    await passAppearanceStage(["c_mat", "c_light"]);
-    await passAppearanceStage(["c_mat", "c_light"]);
+    await reviewAppearanceStage(["c_mat", "c_light"]);
+    blender.towerOccluded = true;
+    await reviewAppearanceStage(["c_mat", "c_light"], true);
+    blender.towerOccluded = false;
+    await reviewAppearanceStage(["c_mat", "c_light"]);
 
     // 6. In FINAL: run edit, inspect global_diff, report a macro_geometry blocker gap -> verify workflowState.recommendedBackprop!
+    blender.darkRender = true;
     const fMeta = await runEdit();
+    blender.darkRender = false;
     assert.equal(fMeta.workflowState.phase, "final");
+    assert.equal(fMeta.inspection.summary.appearanceColorMetrics[0].severity, "severe_mismatch");
+    assert.equal(fMeta.workflowState.recommendedBackprop, undefined, "Appearance mismatch alone is not geometry evidence");
     await call("scene_get", { sceneId, images: "material_diagnostic" });
     await call("scene_get", { sceneId, images: "render" });
     await call("scene_get", { sceneId, images: "global_diff" });
@@ -554,7 +577,7 @@ test("MCP closed loop: plan_overlay gate, asset_preflight, cross-stage scene_rev
     const revState2 = revHop2.structuredContent as any;
     assert.equal(revState2.workflowState.phase, "appearance");
     assert.equal(revState2.workflowState.compositionApproved, true);
-    await passAppearanceStage(["c_mat", "c_light"]);
+    await reviewAppearanceStage(["c_mat", "c_light"]);
     const afterHop2 = (await call("scene_get", { sceneId, images: "none" })).structuredContent as any;
     assert.equal(afterHop2.workflowState.phase, "final", "Appearance backprop must return directly to final");
     assert.equal(afterHop2.backpropHops, 2);

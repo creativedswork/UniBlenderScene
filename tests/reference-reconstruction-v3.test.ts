@@ -272,6 +272,20 @@ test("Task 2: SceneStore.plan enforces referenceConsistency, per-view mask check
       ],
     } as unknown as Plan);
     assert.equal(planned.stage, "edit");
+
+    const patched = store.planPatch(scene.id, {
+      requestId: "update-primary-silhouette",
+      expectedIteration: planned.iteration,
+      expectedPhase: "geometry",
+      expectedStatus: "edit",
+      expectedUpdatedAt: planned.updatedAt,
+      additionalBudget: 1,
+      feedback: "Refine the primary terrain silhouette.",
+      sourceGapIds: ["primary-terrain"],
+      upsertReferenceChecks: [{ ...planned.plan!.referenceChecks![0]!, tolerance: 0.24 }],
+    });
+    assert.equal(patched.plan?.referenceChecks?.find(c => c.id === "c2_box")?.tolerance, 0.08,
+      "Changing the primary check must preserve the auxiliary check's base tolerance");
   } finally {
     if (oldRefRoots === undefined) delete process.env.LOCAL_REFERENCE_ROOTS;
     else process.env.LOCAL_REFERENCE_ROOTS = oldRefRoots;
