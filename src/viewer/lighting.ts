@@ -36,6 +36,17 @@ export function setPreviewLightEnergy(light: THREE.Light, energy: number) {
   else light.intensity = energy;
 }
 
+export function solidWorldTexture(color: number[]) {
+  // PMREM builds cubemap faces from a quarter of the panorama width.
+  const width = 64, height = 32;
+  const pixel = [color[0] ?? 0, color[1] ?? 0, color[2] ?? 0, 1];
+  const data = new Float32Array(width * height * 4);
+  for (let offset = 0; offset < data.length; offset += 4) data.set(pixel, offset);
+  const texture = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, THREE.FloatType);
+  texture.needsUpdate = true;
+  return texture;
+}
+
 /** Budget fragment samplers before the first WebGL draw, including offscreen captures. */
 export function limitPreviewShadows(scene: THREE.Scene, camera: THREE.Camera, maxSamplers: number, planarReflection: boolean) {
   const eye = camera.getWorldPosition(new THREE.Vector3());

@@ -17,7 +17,8 @@ import { DenoiseMaterial, PhysicalCamera, WebGLPathTracer } from "three-gpu-path
 import { connectThreeRT } from "./threert-live.js";
 import { keyboardNavigation } from "./navigation.js";
 import { createNodePreview } from "./node-preview.js";
-import { addPlanarReflection, applyLightmaps, captureEnvironment, limitPreviewShadows, limitRasterLights, setPreviewLightEnergy, sharpenThinGlass, type Lightmap } from "./lighting.js";
+import { addPlanarReflection, applyLightmaps, captureEnvironment, limitPreviewShadows, limitRasterLights, setPreviewLightEnergy, sharpenThinGlass, solidWorldTexture, type Lightmap } from "./lighting.js";
+import { pathTracingMaterials, preparePathTracing } from "./path-tracing.js";
 import { solarVolumeShader, fogUniforms, shaftUniforms } from "./solar-volumes.js";
 import { maxViewerAssetBytes, type ExportEffects } from "../render-effects.js";
 
@@ -89,6 +90,8 @@ let viewer: {
   position: THREE.Vector3; target: THREE.Vector3; zoom: number; textures: THREE.Texture[]; resize: ResizeObserver;
   restoreProjection: () => void;
   meshesById: Map<string, THREE.Mesh[]>;
+  tracingMaterials: THREE.Material[];
+  renderingNote: string;
 } | undefined;
 const message = (text: string) => { el("message").textContent = text; };
 const artifact = (name: string) => snapshot?.artifacts.find((item) => item.name === name)?.url;
@@ -375,6 +378,7 @@ function dispose() {
     if (object instanceof THREE.Light) object.dispose();
   });
   for (const texture of viewer.textures) texture.dispose();
+  for (const material of viewer.tracingMaterials) material.dispose();
   viewer.tracer?.dispose();
   viewer.reflection?.dispose();
   viewer.probe?.dispose();
@@ -427,7 +431,8 @@ function setMode(value: string) {
   el("threert-live").style.display = mode === "threert" ? "flex" : "none";
   liveViewer?.setActive(mode === "threert");
   if (mode === "threert") el("empty").style.display = "none";
-  el("note").textContent = mode === "threert" ? "点击画面后 WASD 移动 · Shift 加速 · 拖动绕转 · 滚轮缩放 · 右键平移" : "Click view, then WASD to move · Shift to speed up · Drag to orbit · Scroll to zoom · Right-drag to pan";
+  const navigationNote = mode === "threert" ? "点击画面后 WASD 移动 · Shift 加速 · 拖动绕转 · 滚轮缩放 · 右键平移" : "Click view, then WASD to move · Shift to speed up · Drag to orbit · Scroll to zoom · Right-drag to pan";
+  el("note").textContent = mode === "3d" && viewer?.renderingNote ? `${viewer.renderingNote} ${navigationNote}` : navigationNote;
   el<HTMLButtonElement>("reset").disabled = mode === "threert" ? !liveViewer : mode !== "3d" || !viewer;
   updateSelectionBox();
 }
@@ -934,8 +939,13 @@ async function loadModel(url: string) {
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     const scene = new THREE.Scene(); scene.add(gltf.scene);
-    const raster = profile.previewAppearance?.renderMode === "raster" || Boolean(gltf.animations.length ||
+    const rasterRequested = profile.previewAppearance?.renderMode === "raster" || Boolean(gltf.animations.length ||
       profile.vfx?.precipitation?.some(effect => effect.count > 0) || profile.vfx?.ripples?.length || profile.vfx?.animation);
+    const tracePlan = rasterRequested ? undefined : pathTracingMaterials(gltf.scene);
+    const uvFallback = Boolean(tracePlan?.incompatible.length);
+    const raster = rasterRequested || uvFallback;
+    const renderingNote = uvFallback ? "Using raster preview to preserve materials with incompatible UV sets." :
+      tracePlan?.hasClearcoat ? "Path tracing approximates clearcoat with the base material." : "";
     if (raster) { renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true; }
     const meshesById = new Map<string, THREE.Mesh[]>();
     const indexMeshes = (object: THREE.Object3D, inherited?: string, visible = true) => {
@@ -1004,11 +1014,7 @@ async function loadModel(url: string) {
     if (world.environmentUri) {
       const environmentURL = await assetURL("environment.exr", url);
       environment = await exr.loadAsync(environmentURL);
-    } else {
-      const [r = 0, g = 0, b = 0] = world.color;
-      environment = new THREE.DataTexture(new Float32Array([r, g, b, 1, r, g, b, 1]), 2, 1, THREE.RGBAFormat, THREE.FloatType);
-      environment.needsUpdate = true;
-    }
+    } else environment = solidWorldTexture(world.color);
     environment.colorSpace = THREE.LinearSRGBColorSpace;
     environment.mapping = THREE.EquirectangularReflectionMapping;
     scene.environment = environment;
@@ -1065,6 +1071,7 @@ async function loadModel(url: string) {
     controls.enableDamping = true; controls.update();
     const navigation = keyboardNavigation(camera, controls, renderer.domElement, () => mode === "3d" && controls.enabled);
     const aspect = profile.render.resolutionX / profile.render.resolutionY;
+    const matchBlenderFrame = Boolean(exportedCamera && profile.previewMode !== "structural" && Number.isFinite(aspect) && aspect > 0);
     const planarReflection = raster ? profile.previewAppearance?.planarReflection : undefined;
     const shadowMaps = limitPreviewShadows(scene, camera, renderer.capabilities.maxTextures, Boolean(planarReflection));
     const probe = raster && profile.previewAppearance?.reflectionProbe ?
@@ -1074,8 +1081,9 @@ async function loadModel(url: string) {
       limitRasterLights(scene, camera);
     }
     const reflection = planarReflection ? addPlanarReflection(scene, gltf.scene, planarReflection) : undefined;
-    const tracer = raster ? undefined : new WebGLPathTracer(renderer);
-    if (tracer) {
+    const tracer = !raster && tracePlan ? new WebGLPathTracer(renderer) : undefined;
+    const tracingMaterials: THREE.Material[] = [];
+    if (tracer && tracePlan) {
       tracer.bounces = 8;
       tracer.transmissiveBounces = 12;
       tracer.filterGlossyFactor = 0.2;
@@ -1085,7 +1093,7 @@ async function loadModel(url: string) {
       tracer.renderDelay = 100;
       tracer.dynamicLowRes = true;
       tracer.textureSize.set(1024, 1024);
-      tracer.setScene(scene, camera);
+      tracingMaterials.push(...preparePathTracing(tracePlan, () => { tracer.setScene(scene, camera); }));
       tracer.renderToCanvas = false;
     }
     const display = await displayTransform(profile, textures);
@@ -1106,8 +1114,10 @@ async function loadModel(url: string) {
       }
     };
     const resize = new ResizeObserver(() => {
-      const w = el("stage").clientWidth, h = el("stage").clientHeight;
-      if (!w || !h) return;
+      const width = el("stage").clientWidth, height = el("stage").clientHeight;
+      if (!width || !height) return;
+      const w = matchBlenderFrame ? Math.max(1, Math.round(Math.min(width, height * aspect))) : width;
+      const h = matchBlenderFrame ? Math.max(1, Math.round(Math.min(height, width / aspect))) : height;
       renderer.setSize(w, h);
       const viewportAspect = w / h;
       if (camera instanceof THREE.PerspectiveCamera) camera.aspect = viewportAspect;
@@ -1179,7 +1189,7 @@ async function loadModel(url: string) {
       gl.flush();
     }, 16);
     viewer = { renderer, scene, camera, controls, navigation, tracer, reflection, probe, denoise, denoiseTarget, display, effects, weather, frameTimer,
-      position, target, zoom: camera.zoom, textures, resize, restoreProjection, meshesById };
+      position, target, zoom: camera.zoom, textures, resize, restoreProjection, meshesById, tracingMaterials, renderingNote };
     resize.observe(el("stage"));
     renderer.domElement.dataset.renderer = raster ? "raster" : "path-tracing";
     renderer.domElement.dataset.bounces = String(tracer?.bounces ?? 0);
@@ -1190,7 +1200,7 @@ async function loadModel(url: string) {
     if (profile.previewAppearance?.dust) renderer.domElement.dataset.effects += ",dust";
     if (profile.vfx?.volumes?.length) renderer.domElement.dataset.effects += ",volumes";
     if (weather) renderer.domElement.dataset.effects += ",weather";
-    renderer.domElement.title = (profile.warnings ?? []).join("\n");
+    renderer.domElement.title = [renderingNote, ...(tracePlan?.incompatible ?? []), ...(profile.warnings ?? [])].filter(Boolean).join("\n");
     if (profile.effects?.shafts.length) renderer.domElement.dataset.effects += ",sun-shafts";
     if (profile.effects?.fog?.some(fog => !profile.vfx?.volumes?.some(volume => volume.name === fog.name))) renderer.domElement.dataset.effects += ",local-fog";
     renderer.domElement.dataset.dustLighting = effects?.dustLighting ?? "ambient";

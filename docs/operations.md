@@ -425,10 +425,15 @@ only.
 
 ### Static lighting bakes and browser rendering
 
-After final scene review, call `scene_bake` with `lightingBakes` entries naming
-each receiver (`objectName`), `samples` (16–1024, default 128), and `resolution`
-(64–4096, default 512). The new tool defaults to `mode: "lightmap"`. Poll
-`scene_get` until the job completes, then call `scene_export` to package the result.
+After final scene review, `scene_export` can select visible static opaque
+diffuse surfaces from the reviewed camera and bake direct and indirect lighting
+for the default browser preview. It budgets up to eight receivers and skips
+automatic selection when visible mesh or light animation is present.
+
+To choose receivers manually, call `scene_bake` with `lightingBakes` entries
+naming each receiver (`objectName`), `samples` (16–1024, default 128), and
+`resolution` (64–4096, default 512). The tool defaults to `mode: "lightmap"`.
+Poll `scene_get` until the job completes, then call `scene_export` to package the result.
 These bakes preserve PBR materials and source UVs, add a separate UV channel,
 and export `lightmap-*.png` files alongside the GLB and render profile. The
 bundled viewer uses raster rendering for these exports, so camera movement
@@ -439,8 +444,10 @@ Baking prepares a separate scene copy without changing the reviewed checkpoint
 or its workflow stage. Results are cached by source file content, bake settings
 and bake script version under `.canova/runs/<scene>/postprocess/bakes/<id>/`.
 Changing only preview appearance reuses the prepared copy. The existing
-`scene_export.lightingBakes` argument remains supported and prepares missing
-results automatically; its omitted `mode` retains legacy appearance baking.
+`scene_export.lightingBakes` argument remains supported. Omitting it reuses
+a non-empty manual selection or selects receivers automatically.
+`lightingBakes: []` skips automatic selection for that export. A named receiver
+with an omitted `mode` retains legacy appearance baking.
 On `scene_bake`, omitted `lightingBakes` reuses the active selection; `[]`
 clears explicit receivers (source object bake flags still apply).
 

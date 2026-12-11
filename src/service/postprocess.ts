@@ -7,6 +7,8 @@ import { fileHash } from "./experience.js";
 export type LightingBake = { objectName: string; resolution: number; mode?: "appearance" | "lightmap"; samples?: number };
 export type BakeResult = {
   id: string; sourceBlendSha256: string; pipelineHash: string; lightingEnabled: boolean;
+  automaticLighting?: boolean;
+  automaticReceivers?: LightingBake[];
   lightingBakes: LightingBake[]; directory: string; cacheHit: boolean;
   bakedObjects: string[]; bakedTints: Record<string, number[]>;
   lightmaps: { objectName: string; uri: string; uvChannel: number; scale: number; samples: number; resolution: number }[];
@@ -26,10 +28,10 @@ export function lightingBakeRequests(requests: LightingBake[]): LightingBake[] {
 
 /** Call inside SceneStore's serialized Blender queue; this never edits the source checkpoint. */
 export async function prepareBake(blender: BlenderExecutor, source: string, sceneDirectory: string,
-  lightingBakes: LightingBake[], lightingEnabled = true, sceneId?: string): Promise<BakeResult> {
+  lightingBakes: LightingBake[], lightingEnabled = true, sceneId?: string, automaticLighting = false): Promise<BakeResult> {
   const template = readFileSync(new URL("../../runtime/blender/postprocess/bake.py", import.meta.url), "utf8");
   const pipelineHash = createHash("sha256").update(template).digest("hex");
-  const info = { version: 1, sourceBlendSha256: fileHash(source), pipelineHash, lightingBakes, lightingEnabled };
+  const info = { version: 1, sourceBlendSha256: fileHash(source), pipelineHash, lightingBakes, lightingEnabled, automaticLighting };
   const id = createHash("sha256").update(JSON.stringify(info)).digest("hex");
   const directory = join(sceneDirectory, "postprocess", "bakes", id);
   const read = (): Omit<BakeResult, "directory" | "cacheHit"> | undefined => {
@@ -50,6 +52,7 @@ export async function prepareBake(blender: BlenderExecutor, source: string, scen
       .replace("__OUTPUT_DIRECTORY__", JSON.stringify(directory))
       .replace("__LIGHTING_BAKES__", JSON.stringify(lightingBakes))
       .replace("__LIGHTING_ENABLED__", lightingEnabled ? "True" : "False")
+      .replace("__AUTOMATIC_LIGHTING__", automaticLighting ? "True" : "False")
       .replace("__BAKE_INFO_JSON__", JSON.stringify(JSON.stringify({ ...info, id })));
     await blender.execute(code, sceneId);
     metadata = read();

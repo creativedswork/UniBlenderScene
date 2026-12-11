@@ -1,6 +1,6 @@
 {
   "name": "uni-blender-scene",
-  "version": "0.10.2",
+  "version": "0.10.4",
   "description": "Blender scene creation and review for TRAE and other agent harnesses, powered by shared Skills and MCP.",
   "author": {
     "name": "CreativeDSWork"

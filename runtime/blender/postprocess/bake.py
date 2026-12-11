@@ -3,6 +3,7 @@ import json
 import math
 import os
 from array import array
+from collections import Counter, defaultdict
 
 import bpy
 from mathutils import Matrix, Vector
@@ -11,7 +12,105 @@ source = __SOURCE_BLEND__
 directory = __OUTPUT_DIRECTORY__
 lighting_bakes = __LIGHTING_BAKES__
 lighting_enabled = __LIGHTING_ENABLED__
+automatic_lighting = __AUTOMATIC_LIGHTING__
 bake_info = json.loads(__BAKE_INFO_JSON__)
+
+
+def animated(data):
+    return bool(data and (
+        data.action or len(data.drivers) or any(not track.mute for track in data.nla_tracks)))
+
+
+def material_output(material):
+    if not material or not material.use_nodes:
+        return None
+    return next((node for node in material.node_tree.nodes
+                 if node.type == "OUTPUT_MATERIAL" and node.is_active_output), None)
+
+
+def volume_only(material):
+    output = material_output(material)
+    return output and output.inputs["Volume"].is_linked and not output.inputs["Surface"].is_linked
+
+
+def opaque_diffuse(material):
+    output = material_output(material)
+    if not output or output.inputs["Volume"].is_linked:
+        return False
+    surface = output.inputs["Surface"]
+    shader = surface.links[0].from_node if surface.is_linked else None
+    if not shader or shader.type != "BSDF_PRINCIPLED":
+        return False
+    for name in ("Alpha", "Transmission Weight", "Metallic"):
+        if shader.inputs[name].is_linked:
+            return False
+    return (shader.inputs["Alpha"].default_value >= .999
+            and shader.inputs["Transmission Weight"].default_value <= .01
+            and shader.inputs["Metallic"].default_value < .9)
+
+
+def automatic_receivers(scene):
+    camera = scene.camera
+    if not camera or camera.data.type not in {"PERSP", "ORTHO"}:
+        return []
+    if any(animated(obj.animation_data) or animated(getattr(obj.data, "animation_data", None))
+           for obj in scene.objects if obj.type in {"LIGHT", "MESH"} and obj.visible_get() and not obj.hide_render):
+        return []
+    if scene.world and (animated(scene.world.animation_data)
+                        or animated(getattr(scene.world.node_tree, "animation_data", None))):
+        return []
+
+    frame = camera.data.view_frame(scene=scene)
+    left, right = min(v.x for v in frame), max(v.x for v in frame)
+    bottom, top = min(v.y for v in frame), max(v.y for v in frame)
+    world = camera.matrix_world.normalized()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    hits = Counter()
+    transparent_to_camera = {obj.name for obj in scene.objects if obj.type == "MESH" and (
+        obj.hide_render or (obj.material_slots and all(volume_only(slot.material) for slot in obj.material_slots)))}
+    grid = 24
+    forward = world.to_3x3() @ Vector((0, 0, -1))
+    for row in range(grid):
+        for col in range(grid):
+            point = Vector((left + (col + .5) * (right - left) / grid,
+                            bottom + (row + .5) * (top - bottom) / grid, frame[0].z))
+            direction = (world.to_3x3() @ point).normalized() if camera.data.type == "PERSP" else forward
+            origin = world.translation if camera.data.type == "PERSP" else world @ Vector((point.x, point.y, 0))
+            for _ in range(8):
+                found, point, _, _, obj, _ = scene.ray_cast(depsgraph, origin, direction, distance=camera.data.clip_end)
+                if not found:
+                    break
+                if obj.name not in transparent_to_camera:
+                    hits[obj.name] += 1
+                    break
+                origin = point + direction * .0001
+
+    groups = defaultdict(list)
+    for name, coverage in hits.items():
+        obj = scene.objects.get(name)
+        if not obj or obj.type != "MESH" or obj.hide_render or not obj.visible_get() or obj.get("codex_bake_lighting"):
+            continue
+        if (not obj.data.uv_layers.active or len(obj.data.uv_layers) >= 4 or not obj.material_slots
+                or obj.data.shape_keys or obj.rigid_body or any(m.type in {"ARMATURE", "CLOTH", "SOFT_BODY"} for m in obj.modifiers)
+                or not all(opaque_diffuse(slot.material) for slot in obj.material_slots)):
+            continue
+        owner = obj
+        while owner and not owner.get("scene_node_id"):
+            owner = owner.parent
+        group = str(owner["scene_node_id"]) if owner else obj.name
+        groups[group].append((obj.name, coverage))
+
+    # Keep groups together so repeated pieces do not alternate baked and live lighting.
+    chosen = []
+    def map_coverage(parts):
+        return sum(count for _, count in parts) / len(parts)
+
+    for group in sorted(groups.values(), key=lambda parts: (-map_coverage(parts), min(parts))):
+        if len(chosen) + len(group) > 8 or sum(count for _, count in group) < 4:
+            continue
+        chosen.extend({"objectName": name, "resolution": 256, "mode": "lightmap", "samples": 48}
+                      for name, _ in sorted(group))
+    return chosen
 
 
 def bake_static_lighting(scene):
@@ -427,7 +526,8 @@ try:
     bpy.ops.wm.open_mainfile(filepath=source)
     scene = bpy.context.scene
     expand_collection_instances(scene)
-    for request in lighting_bakes:
+    automatic_receivers_used = automatic_receivers(scene) if lighting_enabled and automatic_lighting else []
+    for request in lighting_bakes + automatic_receivers_used:
         obj = scene.objects.get(request["objectName"])
         if obj is None or obj.type != "MESH" or obj.hide_render:
             raise ValueError("Lighting bake requires a visible mesh: " + request["objectName"])
@@ -439,7 +539,8 @@ try:
     baked_tints = {name: list(scene.objects[name]["codex_preview_emissive_tint"])
                    for name in baked_objects if "codex_preview_emissive_tint" in scene.objects[name]}
     bpy.ops.wm.save_as_mainfile(filepath=os.path.join(directory, "prepared.blend"))
-    bake_info.update(bakedObjects=baked_objects, lightmaps=lightmaps, bakedTints=baked_tints, materials=material_bakes)
+    bake_info.update(bakedObjects=baked_objects, lightmaps=lightmaps, bakedTints=baked_tints,
+                     materials=material_bakes, automaticReceivers=automatic_receivers_used)
     with open(os.path.join(directory, "bake.json"), "w", encoding="utf8") as file:
         json.dump(bake_info, file, indent=2)
     result = bake_info

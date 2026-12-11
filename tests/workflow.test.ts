@@ -809,9 +809,11 @@ test("explicit lighting bakes invalidate final export cache without changing the
   writeFileSync(join(directory, "render-profile.json"), JSON.stringify({ camera: { name: "Camera" } }));
   store.export(scene.id); await store.settled();
   assert.equal(scene.job?.status, "done", scene.error);
+  assert.equal(scene.bake?.automaticLighting, true);
   const originalVersion = scene.exportVersion;
   store.export(scene.id, false, [{ objectName: "Cube", resolution: 512 }]); await store.settled();
   assert.equal(scene.job?.status, "done", scene.error);
+  assert.equal(scene.bake?.automaticLighting, false);
   assert.notEqual(scene.exportVersion, originalVersion);
   const version = scene.exportVersion;
   store.export(scene.id); await store.settled();

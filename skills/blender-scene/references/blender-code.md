@@ -38,8 +38,8 @@ available. Use imports for other modules you need.
 - The viewer exports the active camera, reconstructs lights from a render
   profile, and loads the world EXR when present. Blender compositor effects,
   volumes, and indirect lighting can differ in WebGL. Review the PNG render.
-- For a clear interactive preview of static opaque surfaces, use
-  `scene_bake` after final review, with `lightingBakes` entries containing
+- Final export can automatically bake visible static opaque diffuse surfaces.
+  To choose specific receivers, use `scene_bake` after final review, with `lightingBakes` entries containing
   `objectName`, `resolution` (start at 512), and `samples: 128`. The tool defaults
   to `mode: "lightmap"`. Poll `scene_get`, then call `scene_export` to package
   the prepared result. Prepare source material UVs
@@ -51,8 +51,9 @@ available. Use imports for other modules you need.
   surfaces and verify the result in the bundled viewer.
   Baking preserves the reviewed checkpoint and workflow stage. Results are
   reused while source content, bake settings and bake script version match;
-  changing only preview appearance does not rebake. Omitted `lightingBakes`
-  reuses the active selection; `[]` clears explicit receivers while source
+  changing only preview appearance does not rebake. On `scene_export`, omitted
+  `lightingBakes` preserves a non-empty manual selection or enables automatic
+  selection. Pass `[]` to skip automatic selection for that export. Source
   object bake flags still apply.
 - For wet roads, `scene_export.previewAppearance.planarReflection` selects one
   horizontal mesh by name. `reflectionProbe: [x, y, z]` captures the static

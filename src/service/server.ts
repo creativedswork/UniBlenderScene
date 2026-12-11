@@ -757,9 +757,9 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   }, ({ sceneId, lightingBakes }) => guarded(() => result(store.bake(sceneId, lightingBakes))));
   server.registerTool("scene_export", {
     title: "Export reviewed scene",
-    description: "Package the reviewed scene and prepared bake as GLB, profile, lightmaps, scene-graph.json and manifest.json. Prefer scene_bake first; legacy callers prepare a missing bake automatically. Reuses valid prepared textures when only preview appearance changes. Built graph nodes must map by scene_node_id to exported meshes. Async: poll scene_get images=none, then verify the viewer. Requires presentation.purpose=delivery.",
+    description: "Package the reviewed scene as GLB, profile, lightmaps, scene-graph.json and manifest.json. By default, bake direct and indirect illumination for visible static diffuse surfaces and use the maps in the raster preview. An explicit receiver list or path-tracing mode controls this choice. Reuses valid prepared textures when only preview appearance changes. Built graph nodes must map by scene_node_id to exported meshes. Async: poll scene_get images=none, then verify the viewer. Requires presentation.purpose=delivery.",
     inputSchema: { ...idSchema, lightingBakes: z.array(lightingBake).max(100).optional()
-      .describe("Compatibility input; prefer scene_bake. Omitted uses the active bake settings. [] clears explicit receivers; omitted mode retains legacy appearance baking."),
+      .describe("Omitted preserves a non-empty selection prepared with scene_bake or a previous export, otherwise selects receivers automatically. [] skips automatic receivers for this export. Source bake flags still apply. Omitted mode on a named receiver uses legacy appearance baking."),
       previewAppearance: jsonOr(z.object({ exposureEV: z.number().min(-3).max(3).optional(), saturation: z.number().min(0).max(2).optional(),
         renderMode: z.enum(["pathtracing", "raster"]).optional().describe("Raster displays baked lightmaps without progressive sampling."),
         planarReflection: z.string().trim().min(1).max(256).optional().describe("Name of a horizontal mesh whose top surface supplies one real-time planar reflection in raster mode."),
