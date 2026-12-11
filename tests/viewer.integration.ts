@@ -5,6 +5,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { build } from "esbuild";
 import { chromium } from "playwright";
+import { PNG } from "pngjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -13,6 +14,26 @@ import { startServer } from "../src/service/server.js";
 const evidence = process.argv[2];
 if (!evidence) throw new Error("Pass the evidenceDirectory printed by npm run test:blender.");
 const root = resolve(evidence);
+
+function redFixturePatch(image: PNG) {
+  let count = 0, x = 0, y = 0, red = 0, green = 0, blue = 0;
+  for (let pixel = 0; pixel < image.width * image.height; pixel++) {
+    const offset = pixel * 4;
+    const r = image.data[offset]!, g = image.data[offset + 1]!, b = image.data[offset + 2]!;
+    if (r <= 75 || r <= 1.65 * g || r <= 1.65 * b) continue;
+    count++;
+    x += pixel % image.width;
+    y += Math.floor(pixel / image.width);
+    red += r; green += g; blue += b;
+  }
+  assert.ok(count, "The red Blender fixture must be visible in the frame");
+  return {
+    center: [x / (count * image.width), y / (count * image.height)],
+    coverage: count / (image.width * image.height),
+    color: [red / count, green / count, blue / count],
+  };
+}
+
 const snapshot = JSON.parse(await readFile(resolve(root, "scene.json"), "utf8"));
 const reviewSnapshot = JSON.parse(await readFile(resolve(root, "composition.json"), "utf8"));
 const workSnapshot = JSON.parse(await readFile(resolve(root, "geometry.json"), "utf8"));
@@ -224,8 +245,12 @@ try {
   const viewportBounds = await canvas.boundingBox(); assert.ok(viewportBounds);
   assert.equal(graphBounds.y, stageBounds.y, "Scene Graph sits beside the preview.");
   assert.equal(graphBounds.x + graphBounds.width, stageBounds.x, "Preview fills the area to the right of Scene Graph.");
-  assert.ok(Math.abs(viewportBounds.width - stageBounds.width) < 1 && Math.abs(viewportBounds.height - stageBounds.height) < 1,
-    "The interactive canvas fills the preview in both dimensions.");
+  const sourceProfile = JSON.parse(await readFile(files.get(shiftedProfile)!, "utf8"));
+  const sourceAspect = sourceProfile.render.resolutionX / sourceProfile.render.resolutionY;
+  const fittedWidth = Math.min(stageBounds.width, stageBounds.height * sourceAspect);
+  const fittedHeight = Math.min(stageBounds.height, stageBounds.width / sourceAspect);
+  assert.ok(Math.abs(viewportBounds.width - fittedWidth) < 1 && Math.abs(viewportBounds.height - fittedHeight) < 1,
+    "The interactive canvas uses the largest rectangle with the Blender camera's aspect ratio.");
   await frame.getByRole("button", { name: "Expand Studio" }).click();
   await frame.getByRole("treeitem", { name: "Red cube · object" }).waitFor();
   await frame.getByRole("treeitem", { name: "Red cube · object" }).click();
@@ -320,12 +345,14 @@ try {
   await page.waitForFunction(() => (document.getElementById("viewer") as HTMLElement)?.style.height === "650px",
     undefined, { timeout: 10000 });
   assert.equal(await page.locator("#viewer").evaluate((element) => (element as HTMLElement).style.height), "650px");
-  await page.waitForFunction((initialHeight) => {
+  await page.waitForFunction(({ initialHeight, aspect }) => {
     const doc = (document.getElementById("viewer") as HTMLIFrameElement).contentDocument!;
     const stage = doc.getElementById("stage")!.getBoundingClientRect();
     const canvas = doc.querySelector("#canvas canvas")!.getBoundingClientRect();
-    return stage.height > initialHeight && Math.abs(stage.height - canvas.height) < 1 && Math.abs(stage.width - canvas.width) < 1;
-  }, stageBounds.height);
+    return stage.height > initialHeight &&
+      Math.abs(Math.min(stage.height, stage.width / aspect) - canvas.height) < 1 &&
+      Math.abs(Math.min(stage.width, stage.height * aspect) - canvas.width) < 1;
+  }, { initialHeight: stageBounds.height, aspect: sourceAspect });
   const [download] = await Promise.all([
     page.waitForEvent("download"), frame.getByRole("link", { name: "Download GLB", exact: true }).click(),
   ]);
@@ -414,8 +441,22 @@ try {
     return canvas?.getAttribute("data-renderer") === "raster" &&
       canvas.getAttribute("data-effects")?.includes("weather") && Number(canvas.getAttribute("data-frame")) >= 3;
   }, undefined, { timeout: 60000 });
-  assert.equal(await frame.locator("#canvas canvas").getAttribute("data-samples"), "0");
-  await frame.locator("#canvas canvas").screenshot({ path: resolve(root, "viewer-lightmap.png") });
+  const rasterCanvas = frame.locator("#canvas canvas");
+  assert.equal(await rasterCanvas.getAttribute("data-samples"), "0");
+  const previewBytes = await rasterCanvas.screenshot({ path: resolve(root, "viewer-lightmap.png") });
+  const renderPath = files.get(new URL(lightmapSnapshot.renderUrl).pathname)!;
+  const blenderFrame = PNG.sync.read(await readFile(renderPath));
+  const previewFrame = PNG.sync.read(previewBytes);
+  assert.ok(Math.abs(blenderFrame.width / blenderFrame.height - previewFrame.width / previewFrame.height) < 0.01,
+    "Final previews must keep the Blender frame inside a differently shaped viewport");
+  const blenderPatch = redFixturePatch(blenderFrame), previewPatch = redFixturePatch(previewFrame);
+  await writeFile(resolve(root, "viewer-fidelity.json"), JSON.stringify({ blenderPatch, previewPatch }, null, 2));
+  assert.ok(previewPatch.center.every((value, index) => Math.abs(value - blenderPatch.center[index]!) < 0.08),
+    "The fixture must occupy the same region in the Blender and WebGL frames");
+  assert.ok(Math.abs(previewPatch.coverage / blenderPatch.coverage - 1) < 0.45,
+    "The fixture's visible size must stay close to the Blender frame");
+  assert.ok(previewPatch.color.every((value, index) => Math.abs(value - blenderPatch.color[index]!) < 65),
+    "The fixture's rendered color must stay close to the Blender frame");
   await page.goto(`http://127.0.0.1:${(server.address() as { port: number }).port}/native-test`);
   await page.waitForFunction(() => document.querySelector("canvas")?.dataset.renderer === "threert-native-live");
   await page.locator("canvas").click();

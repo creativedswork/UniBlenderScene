@@ -289,6 +289,7 @@ export type Scene = {
   pendingAttempt?: { revisionId?: string; phase?: StageName; previousContentIteration: number };
   appearanceSearch?: AppearanceSearch;
   exportLighting?: LightingBake[];
+  exportAutomaticLighting?: boolean;
   bake?: BakeResult & { iteration: number };
   exportVersion?: string;
   exportPipelineHash?: string;
@@ -4130,6 +4131,7 @@ result = {"reviewViews": 5}
     if (preview && bakes.length) throw new Error("Lighting bakes require a final export.");
     const marker = preview ? "previewedIteration" : "exportedIteration";
     const appearance = structuredClone(preview ? {} : previewAppearance ?? scene.exportAppearance ?? {});
+    const automaticLighting = !preview && lightingBakes === undefined && bakes.length === 0 && appearance.renderMode !== "pathtracing";
     if (appearance.renderMode !== undefined && !["pathtracing", "raster"].includes(appearance.renderMode) ||
         appearance.planarReflection !== undefined && (!appearance.planarReflection.trim() || appearance.planarReflection.length > 256)) {
       throw new Error("Choose a web render mode and a mesh name for the planar reflection.");
@@ -4154,7 +4156,8 @@ result = {"reviewViews": 5}
     const pipelineHash = createHash("sha256").update(template)
       .update(readFileSync(new URL("../../runtime/blender/postprocess/bake.py", import.meta.url))).digest("hex");
     const sameLighting = preview || (JSON.stringify(scene.exportLighting ?? []) === JSON.stringify(bakes) &&
-      JSON.stringify(scene.exportAppearance ?? {}) === JSON.stringify(appearance));
+      JSON.stringify(scene.exportAppearance ?? {}) === JSON.stringify(appearance) &&
+      Boolean(scene.exportAutomaticLighting) === automaticLighting);
     const sameSource = preview || scene.bake?.sourceBlendSha256 === fileHash(this.path(scene, "best.blend"));
     if (sameLighting && sameSource && (preview || scene.exportPipelineHash === pipelineHash) && scene[marker] === target.iteration && scene.job?.status !== "failed" && (!preview || this.hasStructuralPreview(scene))) return scene;
     const iteration = target.iteration;
@@ -4164,7 +4167,7 @@ result = {"reviewViews": 5}
     this.enqueue(scene, preview ? "preview" : "export", async () => {
       if (preview && !this.reviewViewsReady(scene)) await this.generateReviewViews(scene, target);
       const blend = target.source === "current" ? "current.blend" : "best.blend";
-      const bake = preview ? undefined : await prepareBake(this.blender, this.path(scene, blend), this.path(scene, "."), bakes, true, scene.id);
+      const bake = preview ? undefined : await prepareBake(this.blender, this.path(scene, blend), this.path(scene, "."), bakes, true, scene.id, automaticLighting);
       if (bake) {
         scene.bake = { ...bake, iteration };
         for (const map of bake.lightmaps) copyFileSync(this.path(scene, `${bake.directory}/${map.uri}`), `${directory}/${map.uri}`);
@@ -4177,6 +4180,12 @@ result = {"reviewViews": 5}
         .replace("__STRUCTURAL_PREVIEW__", preview ? "True" : "False")
         .replace("__REFERENCE_CAMERA_NAMES__", py(this.referenceCameras(scene).map(view => view.cameraName)));
       await this.blender.execute(code, scene.id);
+      if (bake) {
+        const current = new Set(bake.lightmaps.map(map => map.uri));
+        for (const name of readdirSync(directory)) {
+          if (/^lightmap-\d+\.png$/.test(name) && !current.has(name)) unlinkSync(resolve(directory, name));
+        }
+      }
       const requireCompleteGraph = !preview && scene.stage === "completed" && Boolean(scene.plan?.referenceInventory?.length);
       const alignment = writeGraphExport(directory, iteration, scene.plan?.graph ?? [], scene.stage, scene.remainingGaps ?? [], {
         blend, render: preview ? "review-main.png" : "best.png", kind: target.source, purpose: target.purpose, phase: state.phase,
@@ -4185,7 +4194,8 @@ result = {"reviewViews": 5}
       scene[marker] = iteration;
       if (!preview) {
         scene.exportAlignment = alignment;
-        scene.exportLighting = bakes; scene.exportAppearance = appearance; scene.exportVersion = randomUUID(); scene.exportPipelineHash = pipelineHash;
+        scene.exportLighting = bakes; scene.exportAutomaticLighting = automaticLighting;
+        scene.exportAppearance = appearance; scene.exportVersion = randomUUID(); scene.exportPipelineHash = pipelineHash;
         this.captureExperience(scene);
       }
     });

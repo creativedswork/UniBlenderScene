@@ -277,9 +277,20 @@ for index, position in enumerate(((3,-6,2),(6,-2,2),(-6,-2,2),(4,4,3),(2,-2,8)),
   assert.equal(reviewed.structuredContent!.stage, "completed");
   const sourcePath = join(root, ".canova/runs", id, "best.blend");
   const sourceBeforeExport = await readFile(sourcePath);
+  await call("scene_export", { sceneId: id });
+  const autoExport = await poll(id);
+  const automaticProfile = await (await fetch(autoExport.artifacts.find((file: { name: string }) => file.name === "render-profile.json").url)).json();
+  const automaticReceiver = automaticProfile.lightmaps.find((map: { objectName: string }) => map.objectName === "ShadowReceiver");
+  assert.equal(autoExport.bake.automaticLighting, true);
+  assert.ok(automaticReceiver, "Default delivery bakes the visible diffuse receiver without a manual selection");
+  assert.equal(automaticProfile.previewAppearance.renderMode, "raster");
+  assert.ok(autoExport.artifacts.some((file: { name: string }) => file.name === automaticReceiver.uri));
+  assert.deepEqual(await readFile(sourcePath), sourceBeforeExport);
   const previewAppearance = { exposureEV: 0.6, saturation: 1.1, whiteBalance: [0.9, 1, 1.4], contrast: 1.3, hazeScale: 0.25, dust: { color: [0.25, 0.18, 0.1], wind: [0.2, 0, 0],
     volumes: [{ center: [0, 0, 1], radius: [1.8, 1.8, 0.9], density: 0.2 }] } };
   await call("scene_export", { sceneId: id, lightingBakes: [{ objectName: "RedCube", resolution: 128 }], previewAppearance }); const exported = await poll(id);
+  assert.equal(exported.bake.automaticLighting, false);
+  assert.equal(exported.artifacts.some((file: { name: string }) => /^lightmap-\d+\.png$/.test(file.name)), false);
   assert.ok((await readFile(sourcePath)).equals(sourceBeforeExport), "Export baking must preserve the editable source.");
   const glb = exported.artifacts.find((file: { name: string }) => file.name === "final.glb");
   assert.ok(glb);

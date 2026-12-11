@@ -26,10 +26,12 @@ the finite scoped revision workflow. A legacy `best_effort` result with purpose
 
 ## Export
 
-When presentation purpose is `delivery`, optionally prepare static surface
-lightmaps with `scene_bake` under Blender code guidance, wait for completion,
-then call `scene_export`. Poll `scene_get images=none` for export completion and
-a non-null `renderUrl`. Retain the reviewed source checkpoint.
+When presentation purpose is `delivery`, call `scene_export` to package the
+reviewed checkpoint. The default export selects and bakes visible static
+diffuse receivers for the browser preview when eligible. Use `scene_bake`
+first if the delivery calls for specific receivers. Poll
+`scene_get images=none` for export completion and a non-null `renderUrl`.
+Retain the reviewed source checkpoint.
 
 In an MCP Apps host, call `scene_view` through the chat's MCP connection and
 verify that the interactive preview actually opens before claiming it does.

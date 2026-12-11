@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three";
-import { addPlanarReflection, applyLightmaps, limitPreviewShadows, limitRasterLights, setPreviewLightEnergy, sharpenThinGlass } from "../src/viewer/lighting.js";
+import { addPlanarReflection, applyLightmaps, limitPreviewShadows, limitRasterLights, setPreviewLightEnergy, sharpenThinGlass, solidWorldTexture } from "../src/viewer/lighting.js";
+
+test("a solid world remains linear and provides a complete panorama for PMREM", () => {
+  const world = solidWorldTexture([0.25, 0.5, 1.25]);
+  assert.equal(world.type, THREE.FloatType);
+  assert.equal(world.image.width / world.image.height, 2);
+  assert.ok(world.image.width / 4 >= 16);
+  for (let offset = 0; offset < world.image.data.length; offset += 4) {
+    assert.deepEqual(Array.from(world.image.data.slice(offset, offset + 4)), [0.25, 0.5, 1.25, 1]);
+  }
+});
 
 test("raster clear thin glass samples full-resolution transmission without replacing existing material hooks", () => {
   const glass = new THREE.MeshPhysicalMaterial({ transmission: 0.98, roughness: 0.026 });
