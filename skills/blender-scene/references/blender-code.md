@@ -25,7 +25,19 @@ available. Use imports for other modules you need.
   trigger `Terrain shading violation`), and layer multi-frequency fractal noise,
   ridged crests, and rocky outcrops (`>= 1.5%` crisp `>= 8°` edges) while
   shaping continuous valley/hillside profiles that match the primary reference
-  horizon without burying hero structures.
+  horizon without burying hero structures. In reference reconstructions, prefer
+  pre-injected `scene_utils` reference-grounded builders over hand-guessed
+  analytical mounds:
+  - `scene_utils.build_depth_lifted_terrain(name, cam=..., exclude_boxes=[...], near_m=..., far_m=..., scene_node_id=...)`
+    lifts a smooth continuous terrain heightfield directly from the cached
+    monocular reference depth map with sky/subject masking and inpainting.
+  - `scene_utils.get_ref_anchor_volume(node_id_or_box, cam=..., near_m=..., far_m=...)`
+    unprojects a node's frozen reference box + eroded median depth into a metric
+    3D center, base center, and `(width, depth, height)` footprint.
+  - `scene_utils.sample_scatter_from_ref_regions(cam=..., regions=[...], support_objs=[...], avoid_boxes=[...], count=...)`
+    casts stratified camera rays through reference UV boxes/polygons onto
+    support meshes so trees, boulders, shrubs, and wildflowers appear only where
+    the reference image shows them.
 - For `procedural_scatter` ground-cover nodes (meadow grass, wildflowers, fallen
   leaves), keep individual cluster/blade world height realistic (`0.12–0.55 m`,
   strictly `<= 1.25 m`; giant spikes `> 1.25 m` trigger `Procedural scatter

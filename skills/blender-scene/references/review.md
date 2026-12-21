@@ -20,6 +20,14 @@ high-resolution local view when its visible pixels are insufficient.
 
 ## Local geometry and global composition
 
+During `layout`, verify only the coarse 3D spatial framework from `images: "render"`
+(optionally aided by `images: "alignment"`) and `layoutAnchors`/`nodeBounds`:
+all major subjects present at plausible world meters, rough front-to-back depth
+order, ground support and unobstructed paired camera framing. Never fail `layout`
+for coarse proxy shapes, unimported Provider GLBs, or tight silhouette contour
+gaps—those belong to `geometry` and `composition`. Passing `layout` auto-advances
+to `geometry` and freezes `scene.layoutAnchors`.
+
 In world mode, compare the gray scene with the planned layout from above and
 from representative ground-level positions. Use the structural preview or
 diagnostic cameras when the default view leaves a relationship unclear. Check
@@ -30,10 +38,26 @@ score. Base the visual score on the planned scene.
 
 During geometry with an inventory, inspect every page of `images: "local_crops"`
 (using `cropOffset` when more than 8 prominent nodes exist) and
-`inspection.summary.referenceMeasurements`. The local panels compare each
-prominent reference crop, matching render crop and 45%/55% blend. Update the
-per-asset/part `nodeChecklist`; inventory-backed geometry acceptance requires
-full local-crop inspection. Correct large forms before adding surface detail.
+`inspection.summary.referenceMeasurements`. When isolated thumbnails are present,
+each 3-column geometry panel compares **Col 1** (reference crop + cyan segmentation
+mask), **Col 2** (unoccluded isolated 3D single-prototype / tight-cluster close-up;
+wide merged scatter meshes automatically zoom into a local cluster, and empty/sub-pixel
+thumbnails display a red `BLANK` border), and **Col 3** (segmentation mask alignment:
+cyan = reference mask missing in render, magenta = rendered mask outside reference,
+green = overlap, with `mask[IoU, cov]` and red `MISS 0%` when absent). Do not fail
+`geometry` for minor global camera/pose offset in Col 3 (leave that to `composition`),
+but **never mark a node `passed: true`** if its thumbnail is blank (`[BLANK_THUMB]` /
+`thumbCov < 1%`), if it is a degenerate merged scatter field (`mergedScatterField`
+with `avgFaces <= 2.5`), or if its measured segmentation mask is completely missing
+(`MISSING_IN_MASK` / `cov = 0%`). Never carry over a prior pass when details are
+unobservable—fail it and require real multi-petal/multi-blade `Collection Instance`
+prototypes (`>= 12` faces per prototype cluster). When isolated thumbnails are absent
+(or during `composition`), the 4/5-column panel compares reference crop, render crop,
+same-coordinate contour diff (placement/scale drift), and tight-aligned contour diff
+(pure geometry shape decoupled from pose), plus `poseEdgeF1`, `shapeEdgeF1`, `diagnosis`,
+and 2D->3D `alignmentDelta` hints. Update the per-asset/part `nodeChecklist`;
+inventory-backed geometry acceptance requires full local-crop inspection.
+Correct large forms before adding surface detail.
 
 After each geometry edit, recheck the paired views and structural review views
 for regressions, including unchanged subjects affected by support, terrain,
@@ -44,17 +68,33 @@ with its baseline; expand the comparison when dependencies expand.
 During composition, discrete `object`, `prototype` and
 `procedural_architecture` meshes are frozen. Continuous terrain relief,
 scatter distribution, child assembly and object/camera placement remain
-tunable. Inspect the five gray review views and use `images: "alignment"` for
-required frame matches or optional framing diagnostics.
-Alignment panels blend 45% original reference and 55% appearance render; they
-supplement gray structural evidence rather than replacing it.
-
-Check silhouettes, anchors, global layout, depth and occlusion. Recheck
-previously passing views after editing. For required reference views, apply
-the stage's image measurements. Required checks that fail or lack measurements
-block composition and final regardless of visual score. Composition reaches
-user confirmation when its criteria and required checks pass. Follow the
-returned decision when gaps remain.
+tunable. Inspect the five gray review views and use both `images: "alignment"`
+(Image 1: 45% reference blended under 55% render with numbered badges, real
+rendered contours, and drift arrows; Image 2: dual-color cyan/magenta
+structural contour diff + Edge F1/Chamfer metrics and 2D->3D shift/scale hints)
+and `images: "depth_diff"` (1:1 monocular reference depth, affine-aligned
+Blender Z-depth, and signed depth residual heatmap with stratified near/mid/far
+hotspots D1-D3, `perspectiveDiagnosis` for telephoto/high-camera compression,
+pairwise `orderingViolations`, and segmented skyline zone diagnostics) for every required
+reference view.
+Check silhouettes, anchors, global layout, 3D depth ordering, skyline profile
+and occlusion. Recheck previously passing views after editing. When `perspectiveDiagnosis`
+flags `compressed_telephoto_or_high_camera` (near layer too far while mid/far landmarks read too close)
+or `orderingViolations` flags inverted front-to-back order, do not merely push distant landmarks back:
+use `scene_optimize` with `optimizeCameras: true` (coupled dolly-zoom, height-pitch, and orbit-yaw solver,
+optionally with `movableNodeIds`) to jointly match 2D silhouettes and 3D depth ratios before fine-tuning terrain/scatter.
+For required reference views, apply the stage's image and depth measurements: required
+reference checks that fail or lack measurements, or `compositionDepthMetrics`
+with `severity: "severe_mismatch"` (including severe perspective compression, major node drift, or
+front-to-back ordering inversions), automatically block composition acceptance
+regardless of visual score so the workflow returns to `edit` to repair camera
+distance/lens, terrain relief/slope, or object depth placement within budget.
+If `depth_diff` or `alignment` reveals that a frozen discrete mesh itself has
+wrong 3D proportions, record a `macro_geometry` or `plan_asset` gap in
+`perceptualGaps` so `workflowState.recommendedBackprop` can route a scoped
+upstream revision. Composition reaches user confirmation when its criteria,
+required checks and depth checks pass. Follow the returned decision when gaps
+remain.
 
 ## Submit a review
 
@@ -89,7 +129,14 @@ even when the corresponding light exists. Read
 `scene_get.expectedCriterionIds`, including persistent global criteria.
 Inspect `images=material_diagnostic`, `images=render`, and `images=global_diff`
 (1:1 side-by-side reference, render, and multi-channel residual heatmap) for
-each edited iteration before appearance review. Report open-ended
+each edited iteration before appearance review, alongside `summary.appearanceHealth`
+(`dotCameraForward`, `cycles.diffuseBounces`, stacked/emissive/flat-roughness/no-normal
+warnings) and `appearanceColorMetrics` (`contrastRatio`, `lumaStdRatio`, `dP5`).
+When the reference exhibits clear directional light-vs-shadow modeling or grazing
+lateral shadows while the render is backlit (`dotCameraForward > 0`) or tonally flat
+(`lumaStdRatio < 0.75` / `contrastRatio < 0.70`), fail the review and route a
+`lighting_tone` gap specifying the required key-light azimuth/grazing angle and
+key-to-fill contrast. Report open-ended
 `perceptualGaps` attributing major visual gaps to `rootLayer`
 (`plan_asset`, `macro_geometry`, `macro_composition`, `elastic_detail_medium`,
 `surface_material`, or `lighting_tone`) with `affectedNodeIds` and

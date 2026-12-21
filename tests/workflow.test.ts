@@ -1832,3 +1832,180 @@ test("multi-view references keep primary order, persist, and append atomically",
   const legacyStore = new SceneStore(store.root, blender);
   assert.equal(legacyStore.referenceImages(legacyStore.get(legacy.id))[0]?.assetName, "reference");
 });
+
+test("full-scope geometry revision escapes narrow scoped baseline, allows camera edits, and keeps mid-loop structural rebuilds", async () => {
+  const { store, blender } = setup();
+  const scene = store.create("Hilltop fortress with windmill"); await store.settled();
+  const multiNodePlan: Plan = {
+    ...plan,
+    visualThreshold: 90,
+    graph: [
+      { id: "castle", label: "Castle", kind: "object", parentId: null, blenderObjectNames: ["Castle"], description: "Fortress", sceneRole: "architecture" },
+      { id: "windmill", label: "Windmill", kind: "object", parentId: null, blenderObjectNames: ["Windmill"], description: "Windmill", sceneRole: "subject" },
+      { id: "terrain", label: "Terrain", kind: "object", parentId: null, blenderObjectNames: ["Terrain"], description: "Valley", sceneRole: "terrain" },
+    ],
+    assets: [
+      { nodeId: "castle", kind: "procedural_architecture", reason: "Multi-part procedural fortress" },
+      { nodeId: "windmill", kind: "structure", reason: "Simple wooden frame" },
+      { nodeId: "terrain", kind: "structure", reason: "Continuous terrain" },
+    ],
+    workflow: {
+      compositionApproval: true,
+      stages: [
+        { name: "geometry", criterionIds: ["cube"], budget: 1 },
+        { name: "composition", criterionIds: ["cube"], budget: 2 },
+        { name: "final", criterionIds: ["cube"], budget: 2 },
+      ],
+    },
+  };
+  preparePlan(store, scene, multiNodePlan);
+  const obs = (nodeId = "windmill") => [{ criterionId: "cube", nodeId, target: "T", actual: "A", evidence: "E", sceneEvidence: "S", reason: "R", correction: "C", acceptance: "Acc" }];
+  // Iteration 1: initial rough geometry exhausts initial geometry budget -> awaiting_review
+  blender.value = "iter1-rough";
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, {
+    ...review(scene, 1, 70, false),
+    observations: obs("castle"),
+    nodeChecklist: [
+      { nodeId: "castle", passed: false, evidence: "rough", correction: "rebuild keep" },
+      { nodeId: "windmill", passed: false, evidence: "high", correction: "lower windmill" },
+      { nodeId: "terrain", passed: false, evidence: "mound", correction: "sculpt valley" },
+    ],
+  });
+  assert.equal(scene.stage, "awaiting_review");
+
+  // Branch 1: narrow 1-node scoped revision (windmill only) gets an inflated visualScore=86 & passed=true
+  store.revise(scene.id, {
+    targetPhase: "geometry", additionalBudget: 1, feedback: "Nudge windmill",
+    scopeNodeIds: ["windmill"], expectedIteration: scene.iteration, expectedPhase: "geometry",
+    expectedStatus: "awaiting_review", expectedUpdatedAt: scene.updatedAt, requestId: "rev-windmill-narrow",
+  });
+  blender.value = "iter2-windmill-only";
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, {
+    ...review(scene, 2, 86, false),
+    observations: obs("windmill"),
+    criteria: [{ id: "cube", passed: true, evidence: "windmill ok" }],
+    nodeChecklist: [{ nodeId: "windmill", passed: true, evidence: "windmill aligned" }],
+  });
+  assert.equal(scene.stage, "awaiting_review");
+  assert.equal(scene.best!.iteration, 2);
+  assert.equal(scene.best!.visualScore, 86);
+
+  // Branch 2: full-scope geometry revision with allowCameraEdit=true (allowed in geometry, blocked in final)
+  assert.throws(() => store.revise(scene.id, {
+    targetPhase: "final" as any, additionalBudget: 1, feedback: "bad cam",
+    scopeNodeIds: ["castle"], allowCameraEdit: true,
+    expectedIteration: scene.iteration, expectedPhase: "geometry",
+    expectedStatus: "awaiting_review", expectedUpdatedAt: scene.updatedAt, requestId: "rev-bad-cam",
+  }), /unavailable|geometry or composition/);
+
+  store.revise(scene.id, {
+    targetPhase: "geometry", additionalBudget: 2, feedback: "Rebuild castle, terrain, and camera",
+    scopeNodeIds: ["castle", "windmill", "terrain"], allowCameraEdit: true,
+    expectedIteration: scene.iteration, expectedPhase: "geometry",
+    expectedStatus: "awaiting_review", expectedUpdatedAt: scene.updatedAt, requestId: "rev-full-rebuild",
+  });
+  assert.equal(scene.best, undefined, "Structural revision must not inherit narrower scoped review as unbeatable best");
+  assert.equal(scene.revisions!.at(-1)!.request.allowCameraEdit, true);
+
+  // Round 1 of rebuild: honest low score (62) with all nodes still needing polish must NOT roll back to iter 2
+  blender.value = "iter3-rebuild-r1";
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, {
+    ...review(scene, 3, 62, false),
+    observations: obs("castle"),
+    nodeChecklist: [
+      { nodeId: "castle", passed: false, evidence: "rebuilding", correction: "finish spire" },
+      { nodeId: "windmill", passed: false, evidence: "rebuilding", correction: "align hub" },
+      { nodeId: "terrain", passed: false, evidence: "rebuilding", correction: "carve valley" },
+    ],
+  });
+  assert.equal(scene.stage, "edit");
+  assert.equal(scene.best!.iteration, 3);
+  assert.equal(readFileSync(store.path(scene, "current.blend"), "utf8"), "iter3-rebuild-r1");
+
+  // Round 2 of rebuild: improves to 74 -> promoted to best.blend, NOT rolled back to iter 2's fake 86
+  blender.value = "iter4-rebuild-r2";
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, {
+    ...review(scene, 4, 74, false),
+    observations: obs("castle"),
+    nodeChecklist: [
+      { nodeId: "castle", passed: true, evidence: "upgraded" },
+      { nodeId: "windmill", passed: true, evidence: "upgraded" },
+      { nodeId: "terrain", passed: false, evidence: "minor ridge left", correction: "smooth ridge" },
+    ],
+  });
+  assert.equal(scene.stage, "awaiting_review");
+  assert.equal(scene.best!.iteration, 4);
+  assert.equal(scene.bestContentIteration, 4);
+  assert.equal(readFileSync(store.path(scene, "current.blend"), "utf8"), "iter4-rebuild-r2");
+  assert.equal(readFileSync(store.path(scene, "best.blend"), "utf8"), "iter4-rebuild-r2");
+});
+
+test("mid-stage geometry rebuild does not wipe current.blend before next round, and fuller checklist escapes legacy narrow scene.best", async () => {
+  const { store, blender } = setup();
+  const scene = store.create("Valley scene"); await store.settled();
+  const multiNodePlan: Plan = {
+    ...plan,
+    visualThreshold: 90,
+    graph: [
+      { id: "castle", label: "Castle", kind: "object", parentId: null, blenderObjectNames: ["Castle"], description: "Fortress" },
+      { id: "windmill", label: "Windmill", kind: "object", parentId: null, blenderObjectNames: ["Windmill"], description: "Windmill" },
+    ],
+    assets: [
+      { nodeId: "castle", kind: "procedural_architecture", reason: "Multi-part procedural fortress" },
+      { nodeId: "windmill", kind: "structure", reason: "Simple wooden frame" },
+    ],
+    workflow: {
+      compositionApproval: true,
+      stages: [
+        { name: "geometry", criterionIds: ["cube"], budget: 3 },
+        { name: "composition", criterionIds: ["cube"], budget: 2 },
+        { name: "final", criterionIds: ["cube"], budget: 2 },
+      ],
+    },
+  };
+  preparePlan(store, scene, multiNodePlan);
+  const obs = (nodeId = "castle") => [{ criterionId: "cube", nodeId, target: "T", actual: "A", evidence: "E", sceneEvidence: "S", reason: "R", correction: "C", acceptance: "Acc" }];
+  blender.value = "iter1-baseline";
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, {
+    ...review(scene, 1, 78, false),
+    observations: obs("castle"),
+    nodeChecklist: [
+      { nodeId: "castle", passed: false, evidence: "ok", correction: "refine towers" },
+      { nodeId: "windmill", passed: true, evidence: "ok" },
+    ],
+  });
+  // Round 2 temporarily dips in score during major rebuild: current.blend must stay at iter2 while rounds remain
+  blender.value = "iter2-major-rebuild";
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, {
+    ...review(scene, 2, 65, false),
+    observations: obs("castle"),
+    nodeChecklist: [
+      { nodeId: "castle", passed: false, evidence: "wip", correction: "finish keep" },
+      { nodeId: "windmill", passed: false, evidence: "wip", correction: "re-seat windmill" },
+    ],
+  });
+  assert.equal(scene.stage, "edit");
+  assert.equal(scene.best!.iteration, 1);
+  assert.equal(readFileSync(store.path(scene, "current.blend"), "utf8"), "iter2-major-rebuild");
+
+  // Simulate legacy poisoned narrow scene.best (only 1 node in nodeChecklist, inflated score 90)
+  scene.best = { ...review(scene, 1, 90, true), observations: obs("windmill"), nodeChecklist: [{ nodeId: "windmill", passed: true, evidence: "scoped" }] };
+  blender.value = "iter3-full-review";
+  store.edit(scene.id, "pass"); await store.settled();
+  store.review(scene.id, {
+    ...review(scene, 3, 74, false),
+    observations: obs("castle"),
+    nodeChecklist: [
+      { nodeId: "castle", passed: true, evidence: "rebuilt" },
+      { nodeId: "windmill", passed: false, evidence: "minor", correction: "align blades" },
+    ],
+  });
+  assert.equal(scene.best!.iteration, 3, "Fuller-scope review must escape a narrower-scope poisoned scene.best");
+  assert.equal(readFileSync(store.path(scene, "best.blend"), "utf8"), "iter3-full-review");
+});

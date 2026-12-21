@@ -266,6 +266,247 @@ def _measure_silhouette_iou(width, height, codes, object_boxes, code_counts, all
     return iou, actual_pixels, target_pixels, actual_box, terrain_occ_ratio
 
 
+def _extract_actual_contour(width, height, codes, allowed_codes, object_boxes, max_points=64):
+    """Trace the outer boundary of the largest connected visible silhouette for allowed_codes."""
+    if not allowed_codes or codes is None:
+        return None
+    min_c, min_r, max_c, max_r = width, height, -1, -1
+    for code in allowed_codes:
+        bbox = object_boxes.get(code)
+        if bbox is None:
+            continue
+        if bbox[0] < min_c:
+            min_c = bbox[0]
+        if bbox[1] < min_r:
+            min_r = bbox[1]
+        if bbox[2] > max_c:
+            max_c = bbox[2]
+        if bbox[3] > max_r:
+            max_r = bbox[3]
+    if max_c < min_c or max_r < min_r:
+        return None
+
+    bw = max_c - min_c + 1
+    bh = max_r - min_r + 1
+    # Downsample very large masks onto a compact <=160px grid so Moore-neighbor tracing stays <2ms.
+    step = max(1, math.ceil(max(bw, bh) / 160))
+    gw = max(1, math.ceil(bw / step))
+    gh = max(1, math.ceil(bh / step))
+    grid = bytearray(gw * gh)
+    for gy in range(gh):
+        r0 = min_r + gy * step
+        r1 = min(max_r + 1, r0 + step)
+        for gx in range(gw):
+            c0 = min_c + gx * step
+            c1 = min(max_c + 1, c0 + step)
+            hit = False
+            for r in range(r0, r1):
+                row_slice = codes[r * width + c0 : r * width + c1]
+                for code in row_slice:
+                    if code in allowed_codes:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                grid[gy * gw + gx] = 1
+
+    # Find the starting pixel of the largest connected component (or first foreground pixel for tiny masks).
+    visited = bytearray(gw * gh)
+    best_start = None
+    best_size = 0
+    for gy in range(gh):
+        row_off = gy * gw
+        for gx in range(gw):
+            idx = row_off + gx
+            if not grid[idx] or visited[idx]:
+                continue
+            stack = [(gx, gy)]
+            visited[idx] = 1
+            comp_size = 0
+            top_left = (gx, gy)
+            while stack:
+                cx, cy = stack.pop()
+                comp_size += 1
+                if cy < top_left[1] or (cy == top_left[1] and cx < top_left[0]):
+                    top_left = (cx, cy)
+                for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                    if 0 <= nx < gw and 0 <= ny < gh:
+                        nidx = ny * gw + nx
+                        if grid[nidx] and not visited[nidx]:
+                            visited[nidx] = 1
+                            stack.append((nx, ny))
+            if comp_size > best_size:
+                best_size = comp_size
+                best_start = top_left
+
+    if best_start is None or best_size < 4:
+        return None
+
+    # Moore-neighbor boundary tracing (clockwise 8-neighborhood).
+    dirs = [(-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1)]
+    sx, sy = best_start
+    contour = [(sx, sy)]
+    cx, cy = sx, sy
+    back_dir = 0  # came from left (-1, 0) since best_start is topmost-leftmost
+    limit = min(4096, gw * gh * 4)
+    for _ in range(limit):
+        found = False
+        for k in range(8):
+            d = (back_dir + k) % 8
+            nx = cx + dirs[d][0]
+            ny = cy + dirs[d][1]
+            if 0 <= nx < gw and 0 <= ny < gh and grid[ny * gw + nx]:
+                cx, cy = nx, ny
+                # Next search starts from the neighbor just before the previous cell.
+                back_dir = (d + 5) % 8
+                found = True
+                break
+        if not found:
+            break
+        if (cx, cy) == (sx, sy):
+            break
+        contour.append((cx, cy))
+
+    if len(contour) < 4:
+        return None
+
+    # Uniformly subsample to <= max_points while preserving corner extrema.
+    if len(contour) > max_points:
+        stride = len(contour) / max_points
+        contour = [contour[int(i * stride)] for i in range(max_points)]
+
+    return [
+        [
+            round(min(1.0, max(0.0, (min_c + (gx + 0.5) * step) / width)), 4),
+            round(min(1.0, max(0.0, (min_r + (gy + 0.5) * step) / height)), 4),
+        ]
+        for gx, gy in contour
+    ]
+
+
+def _compute_3d_pca_ratios(allowed_codes, palette, depsgraph, max_pts=512):
+    """Compute normalized 3D vertex PCA eigenvalue ratios (1.0, l2/l1, l3/l1) via Jacobi."""
+    pts = []
+    for code in allowed_codes:
+        obj = palette.get(code)
+        if obj is None:
+            continue
+        candidates = [obj] + list(obj.children_recursive)
+        for item in candidates:
+            if item.hide_render or item.type != "MESH":
+                continue
+            ev = item.evaluated_get(depsgraph)
+            mesh = ev.to_mesh()
+            try:
+                nv = len(mesh.vertices)
+                if nv == 0:
+                    continue
+                mw = ev.matrix_world
+                step = max(1, nv // max(16, max_pts // max(1, len(allowed_codes))))
+                for idx in range(0, nv, step):
+                    w = mw @ mesh.vertices[idx].co
+                    pts.append((float(w.x), float(w.y), float(w.z)))
+                    if len(pts) >= max_pts:
+                        break
+            finally:
+                ev.to_mesh_clear()
+            if len(pts) >= max_pts:
+                break
+        if len(pts) >= max_pts:
+            break
+    n = len(pts)
+    if n < 4:
+        return None
+    mx = sum(p[0] for p in pts) / n
+    my = sum(p[1] for p in pts) / n
+    mz = sum(p[2] for p in pts) / n
+    a = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    for x, y, z in pts:
+        dx, dy, dz = x - mx, y - my, z - mz
+        a[0][0] += dx * dx
+        a[0][1] += dx * dy
+        a[0][2] += dx * dz
+        a[1][1] += dy * dy
+        a[1][2] += dy * dz
+        a[2][2] += dz * dz
+    a[1][0] = a[0][1]
+    a[2][0] = a[0][2]
+    a[2][1] = a[1][2]
+    for i in range(3):
+        for j in range(3):
+            a[i][j] /= n
+    # Cyclic Jacobi eigensolver for 3x3 symmetric matrix
+    for _ in range(12):
+        for p, q in ((0, 1), (0, 2), (1, 2)):
+            apq = a[p][q]
+            if abs(apq) < 1e-12:
+                continue
+            tau = (a[q][q] - a[p][p]) / (2.0 * apq)
+            t = (1.0 / (abs(tau) + math.sqrt(1.0 + tau * tau))) * (1.0 if tau >= 0.0 else -1.0)
+            c = 1.0 / math.sqrt(1.0 + t * t)
+            s = t * c
+            app = a[p][p] - t * apq
+            aqq = a[q][q] + t * apq
+            a[p][p] = app
+            a[q][q] = aqq
+            a[p][q] = a[q][p] = 0.0
+            for r in range(3):
+                if r != p and r != q:
+                    arp = a[r][p]
+                    arq = a[r][q]
+                    a[r][p] = a[p][r] = c * arp - s * arq
+                    a[r][q] = a[q][r] = s * arp + c * arq
+    eigs = sorted([max(0.0, a[0][0]), max(0.0, a[1][1]), max(0.0, a[2][2])], reverse=True)
+    if eigs[0] <= 1e-9:
+        return None
+    return [1.0, round(math.sqrt(eigs[1] / eigs[0]), 3), round(math.sqrt(eigs[2] / eigs[0]), 3)]
+
+
+def _camera_projection_meta(scene, evaluated_camera, allowed_codes, palette, depsgraph):
+    """Capture compact camera FOV and subject distance along camera forward for 2D->3D hints."""
+    cam_data = evaluated_camera.data
+    mw = evaluated_camera.matrix_world
+    cam_origin = mw.translation
+    cam_forward = (mw.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+    frame = list(cam_data.view_frame(scene=scene))
+    top = sorted(frame, key=lambda v: v.y, reverse=True)[:2]
+    bottom = sorted(frame, key=lambda v: v.y)[:2]
+    tl, tr = sorted(top, key=lambda v: v.x)
+    bl, _br = sorted(bottom, key=lambda v: v.x)
+    is_ortho = cam_data.type == "ORTHO"
+    meta = {"isOrtho": is_ortho}
+    if is_ortho:
+        meta["orthoWidth"] = round(float(abs(tr.x - tl.x)), 4)
+        meta["orthoHeight"] = round(float(abs(tl.y - bl.y)), 4)
+    else:
+        z_plane = max(1e-4, abs(float(tl.z)))
+        half_w = max(1e-4, 0.5 * abs(float(tr.x - tl.x)))
+        half_h = max(1e-4, 0.5 * abs(float(tl.y - bl.y)))
+        meta["fovXRad"] = round(float(2.0 * math.atan(half_w / z_plane)), 5)
+        meta["fovYRad"] = round(float(2.0 * math.atan(half_h / z_plane)), 5)
+        meta["focalMm"] = round(float(cam_data.lens), 2)
+
+    xs, ys, zs = [], [], []
+    for code in allowed_codes:
+        obj = palette.get(code)
+        if obj is None:
+            continue
+        bounds = _world_mesh_bounds(obj, depsgraph)
+        if bounds is None:
+            continue
+        bmin, bmax = bounds
+        xs.extend((bmin[0], bmax[0]))
+        ys.extend((bmin[1], bmax[1]))
+        zs.extend((bmin[2], bmax[2]))
+    if xs:
+        center = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), 0.5 * (min(zs) + max(zs))))
+        depth = float((center - cam_origin).dot(cam_forward))
+        if depth > 0.05:
+            meta["subjectDepth"] = round(depth, 3)
+    return meta
+
+
 def _box_terrain_ratio(width, height, codes, norm_box, blocking_terrain):
     if not blocking_terrain or codes is None:
         return 0.0
@@ -294,10 +535,32 @@ def _measure_view(scene, camera, checks, palette, graph, roles, path):
     needs_grid = any(check["kind"] in {"box", "silhouette"} for check in checks)
     codes, object_boxes, code_counts = _scan_code_grid(width, height, pixels) if needs_grid else (None, {}, {})
     terrain_node_ids = {nid for nid, role in roles.items() if role == "terrain"}
+    scatter_node_ids = {nid for nid, role in roles.items() if role == "scatter_layer"}
     terrain_codes = {
         code for code, obj in palette.items()
         if code in code_counts and _belongs(obj, terrain_node_ids, graph)
     } if terrain_node_ids and needs_grid else set()
+    # Render a scatter-free mask for terrain silhouette/box checks so dense foreground grass or
+    # wildflower scatter cannot occlude terrain pixels and trigger false terrain-silhouette regressions.
+    terrain_clean_grid = None
+    if needs_grid and scatter_node_ids and any(
+        roles.get(check["nodeId"]) == "terrain" and check["kind"] in {"silhouette", "box"}
+        for check in checks
+    ):
+        hidden_scatter = [
+            obj for obj in scene.objects
+            if not obj.hide_render and _belongs(obj, scatter_node_ids, graph)
+        ]
+        if hidden_scatter:
+            try:
+                for obj in hidden_scatter:
+                    obj.hide_render = True
+                tw, th, t_pixels = _mask_pixels(scene, path.with_name("visibility_terrain.png"))
+                if tw == width and th == height:
+                    terrain_clean_grid = _scan_code_grid(tw, th, t_pixels)
+            finally:
+                for obj in hidden_scatter:
+                    obj.hide_render = False
 
     def owner(column, row):
         offset = ((height - 1 - row) * width + column) * 4
@@ -320,16 +583,20 @@ def _measure_view(scene, camera, checks, palette, graph, roles, path):
         entry = {"id": check["id"], "camera": camera.name, "samples": []}
         if check["kind"] == "silhouette":
             target_obj_name = check.get("objectName")
+            active_codes, active_boxes, active_counts = (
+                terrain_clean_grid if (node_role == "terrain" and terrain_clean_grid is not None)
+                else (codes, object_boxes, code_counts)
+            )
             allowed_codes = {
                 code for code, obj in palette.items()
-                if code in code_counts and obj.name in allowed and _matches_object_filter(obj, target_obj_name)
+                if code in active_counts and obj.name in allowed and _matches_object_filter(obj, target_obj_name)
             }
             iou, actual_px, target_px, actual_box, terrain_occ = _measure_silhouette_iou(
                 width,
                 height,
-                codes,
-                object_boxes,
-                code_counts,
+                active_codes,
+                active_boxes,
+                active_counts,
                 allowed_codes,
                 check["targetPolygon"],
                 terrain_codes if check_terrain_occ else (),
@@ -346,6 +613,15 @@ def _measure_view(scene, camera, checks, palette, graph, roles, path):
                 entry["actualPixels"] = int(actual_px)
                 entry["targetPixels"] = int(target_px)
                 entry["actualBox"] = actual_box
+                contour = _extract_actual_contour(width, height, active_codes, allowed_codes, active_boxes)
+                if contour:
+                    entry["actualContour"] = contour
+                entry["cameraProjection"] = _camera_projection_meta(
+                    scene, evaluated_camera, allowed_codes, palette, depsgraph
+                )
+                pca_ratios = _compute_3d_pca_ratios(allowed_codes, palette, depsgraph)
+                if pca_ratios is not None:
+                    entry["pcaEigenRatios"] = pca_ratios
                 if overhead_view:
                     entry["overheadView"] = True
                 elif check_terrain_occ and terrain_occ > 0.0:
@@ -356,10 +632,14 @@ def _measure_view(scene, camera, checks, palette, graph, roles, path):
 
         if check["kind"] == "box":
             target_obj_name = check.get("objectName")
+            active_codes, active_boxes, _active_counts = (
+                terrain_clean_grid if (node_role == "terrain" and terrain_clean_grid is not None)
+                else (codes, object_boxes, code_counts)
+            )
             min_c, min_r, max_c, max_r = width, height, -1, -1
             contributing = []
             allowed_codes = set()
-            for code, bbox in object_boxes.items():
+            for code, bbox in active_boxes.items():
                 obj = palette.get(code)
                 if obj is None or obj.name not in allowed or not _matches_object_filter(obj, target_obj_name):
                     continue
@@ -375,7 +655,7 @@ def _measure_view(scene, camera, checks, palette, graph, roles, path):
                     max_r = bbox[3]
             blocking_terrain = terrain_codes - allowed_codes if check_terrain_occ else set()
             if max_c < min_c or max_r < min_r:
-                full_occ = _box_terrain_ratio(width, height, codes, check["targetBox"], blocking_terrain)
+                full_occ = _box_terrain_ratio(width, height, active_codes, check["targetBox"], blocking_terrain)
                 if check_terrain_occ and full_occ > 0.35:
                     entry["reason"] = f"Terrain occlusion violation: {full_occ * 100:.1f}% of target box is occluded by terrain with zero visible subject pixels."
                 else:
@@ -388,6 +668,15 @@ def _measure_view(scene, camera, checks, palette, graph, roles, path):
                     (max_r + 1) / height,
                 ]
                 entry["actualBox"] = actual_box
+                contour = _extract_actual_contour(width, height, active_codes, allowed_codes, active_boxes)
+                if contour:
+                    entry["actualContour"] = contour
+                entry["cameraProjection"] = _camera_projection_meta(
+                    scene, evaluated_camera, allowed_codes, palette, depsgraph
+                )
+                pca_ratios = _compute_3d_pca_ratios(allowed_codes, palette, depsgraph)
+                if pca_ratios is not None:
+                    entry["pcaEigenRatios"] = pca_ratios
                 if overhead_view:
                     entry["overheadView"] = True
                 elif blocking_terrain:

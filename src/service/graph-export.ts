@@ -87,18 +87,22 @@ export function writeGraphExport(directory: string, iteration: number, graph: Sc
       throw new Error(`GLB mesh refers to unknown Scene Graph ID: ${id}`);
     }
   }
+  const isStructuralPreview = profile.previewMode === "structural" || source.purpose !== "delivery";
   const output = graph.map((node) => {
     const meshIndices = index.get(node.id) ?? [];
     if (meshIndices.length) return { ...node, status: "renderable", gltfNodeIndices: meshIndices };
     const isEffectNode = node.status === "effect_only" || node.sceneRole === "volume_effect";
     if (node.kind !== "group" && isEffectNode) {
       const matchedEffect = node.blenderObjectNames.some((name) => exportedEffectObjects.has(name));
-      if (matchedEffect) return { ...node, status: "effect_only", gltfNodeIndices: [] };
+      if (matchedEffect || isStructuralPreview) return { ...node, status: "effect_only", gltfNodeIndices: [] };
       if (node.status === "effect_only" || node.status === "built") {
         throw new Error(`Effect-only Scene Graph node has no exported volume effect: ${node.id}`);
       }
     }
-    if (node.kind !== "group" && node.status === "built") throw new Error(`Built Scene Graph node has no GLB mesh: ${node.id}`);
+    if (node.kind !== "group" && node.status === "built") {
+      if (isStructuralPreview) return { ...node, status: "planned", gltfNodeIndices: [] };
+      throw new Error(`Built Scene Graph node has no GLB mesh: ${node.id}`);
+    }
     if (requireCompleteGraph && node.kind !== "group" && node.status !== "hidden" && node.status !== "unsupported") {
       throw new Error(`Unbuilt Scene Graph node has no GLB mesh: ${node.id}`);
     }
@@ -111,7 +115,7 @@ export function writeGraphExport(directory: string, iteration: number, graph: Sc
   for (const node of output) if (node.kind === "group") {
     if (node.gltfNodeIndices.length > 0 || hasDescendantMesh(node.id)) node.status = "renderable";
     else if (hasDescendantEffect(node.id)) node.status = "effect_only";
-    else if (node.status === "built") throw new Error(`Built Scene Graph group has no GLB mesh descendants: ${node.id}`);
+    else if (node.status === "built" && !isStructuralPreview) throw new Error(`Built Scene Graph group has no GLB mesh descendants: ${node.id}`);
   }
   const { glbSha256, glbBytes } = glbChecksum(glb);
   const world = profile.world as { environmentUri?: string; backgroundEnvironmentUri?: string } | undefined;

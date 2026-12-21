@@ -26,7 +26,10 @@ refinement workflow to change; do not silently reinterpret their coordinates.
    - `"primary_anchored"`: auxiliary concept or AI-illustrated views contain
      perspective drift; image 1 (`reference`) enforces 1.0x tolerance while
      auxiliary views automatically scale tolerance by 1.5x (or use
-     `pairedReference` Camera-Zone Holons for local close-up views).
+     `pairedReference` Camera-Zone Holons for local close-up views). When an
+     auxiliary view contains an explicitly excluded conflict landmark (e.g., an
+     AI-hallucinated windmill placed on the wrong flank), also list its box in
+     `scene_plan.excludedRegions` so `depth_diff` masks that conflict zone.
    For multi-subject reconstructions (`>= 5` non-group nodes), freeze
    `scene_plan.referenceInventory` first by listing visible `foreground`,
    `midground`, and `background` elements per view with `targetBox`,

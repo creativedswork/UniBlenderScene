@@ -77,6 +77,7 @@ export type RegionColorComparison = {
   deltaLumaP95: number;
   deltaLumaP99?: number;
   contrastRatio?: number;
+  lumaStdRatio?: number;
   deltaHighlightFrac?: number;
   deltaSat: number;
   detailRatio: number;
@@ -367,6 +368,9 @@ export function compareRegionColor(reference: RegionValues, render: RegionValues
   const refRange = Math.max(0, refP95 - refP5);
   const renRange = Math.max(0, renP95 - renP5);
   const contrastRatio = refRange >= 16 ? Number((renRange / refRange).toFixed(2)) : 1;
+  const refStd = reference.lumaStd ?? 0;
+  const renStd = render.lumaStd ?? 0;
+  const lumaStdRatio = refStd >= 0.06 ? Number((renStd / refStd).toFixed(2)) : 1;
   const refHighlight = reference.highlightFrac ?? 0;
   const renHighlight = render.highlightFrac ?? 0;
   const deltaHighlightFrac = round4(renHighlight - refHighlight);
@@ -375,11 +379,13 @@ export function compareRegionColor(reference: RegionValues, render: RegionValues
   const renGrad = render.detailGrad ?? 0;
   const detailRatio = refGrad >= 0.003 ? Number((renGrad / refGrad).toFixed(2)) : 1;
 
-  const severeContrast = refRange >= 32 && (contrastRatio < 0.55 || contrastRatio > 1.75);
+  const severeContrast = (refRange >= 32 && (contrastRatio < 0.55 || contrastRatio > 1.75))
+    || (refStd >= 0.09 && lumaStdRatio < 0.58);
   const severeDarkFloor = Math.abs(deltaLumaP5) >= 34;
   const severeHighlightLoss = refHighlight >= 0.035 && deltaHighlightFrac <= -0.025;
   const severeDetailLoss = refGrad >= 0.008 && detailRatio < 0.35;
-  const moderateContrast = refRange >= 32 && (contrastRatio < 0.70 || contrastRatio > 1.45);
+  const moderateContrast = (refRange >= 32 && (contrastRatio < 0.70 || contrastRatio > 1.45))
+    || (refStd >= 0.09 && lumaStdRatio < 0.75);
   const moderateDarkFloor = Math.abs(deltaLumaP5) >= 20;
   const moderateHighlightLoss = refHighlight >= 0.025 && deltaHighlightFrac <= -0.015;
 
@@ -394,6 +400,7 @@ export function compareRegionColor(reference: RegionValues, render: RegionValues
     `dLuma50=${deltaLumaP50 >= 0 ? "+" : ""}${deltaLumaP50}`,
     `dP5=${deltaLumaP5 >= 0 ? "+" : ""}${deltaLumaP5}`,
     `contrast=${contrastRatio}`,
+    ...(refStd >= 0.06 ? [`stdRatio=${lumaStdRatio}`] : []),
     `dSat=${deltaSat >= 0 ? "+" : ""}${deltaSat}`,
   ];
   if (refHighlight >= 0.015 || Math.abs(deltaHighlightFrac) >= 0.015) {
@@ -406,7 +413,7 @@ export function compareRegionColor(reference: RegionValues, render: RegionValues
   else if (renLab[2] - refLab[2] <= -8) notes.push("cooler/bluer cast");
   if (deltaLumaP50 <= -24) notes.push("darker exposure");
   else if (deltaLumaP50 >= 24) notes.push("brighter/washed exposure");
-  if (severeContrast && contrastRatio < 0.55) notes.push("flat/compressed contrast");
+  if ((severeContrast || moderateContrast) && (contrastRatio < 0.70 || lumaStdRatio < 0.75)) notes.push("flat/compressed lighting contrast");
   else if (severeContrast && contrastRatio > 1.75) notes.push("excessive contrast");
   if (deltaLumaP5 >= 34) notes.push("washed dark floor");
   else if (deltaLumaP5 <= -34) notes.push("crushed shadows");
@@ -420,6 +427,7 @@ export function compareRegionColor(reference: RegionValues, render: RegionValues
     deltaLumaP95,
     deltaLumaP99,
     contrastRatio,
+    lumaStdRatio,
     deltaHighlightFrac,
     deltaSat,
     detailRatio,

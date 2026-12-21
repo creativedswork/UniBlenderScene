@@ -765,3 +765,148 @@ test("Task 4 & 5: Composition factor guard unlocks terrain/scatter_layer while f
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Task 6: Composition-first gate prevents premature geometry backprop before camera/scale/depth calibration, and scene_optimize enables grounded scale + depth-driven ray-slide scale", async () => {
+  const root = mkdtempSync(join(tmpdir(), "v6-comp-first-"));
+  const oldRefRoots = process.env.LOCAL_REFERENCE_ROOTS;
+  process.env.LOCAL_REFERENCE_ROOTS = root;
+  try {
+    const png = makeColoredPng(64, 36, [120, 150, 180, 255]);
+    const refPath = join(root, "ref.png");
+    writeFileSync(refPath, PNG.sync.write(png));
+
+    let lastOptCode = "";
+    const fakeBlender: BlenderExecutor = {
+      async execute(code: string) {
+        if (code.includes("CompositionOptimizer")) lastOptCode = code;
+        for (const m of code.matchAll(/save_as_mainfile\(filepath=("([^"]+)"|'([^']+)')\)/g)) {
+          const out = m[2] ?? m[3];
+          if (out) writeFileSync(out, "BLEND");
+        }
+        for (const m of code.matchAll(/filepath\s*=\s*("([^"]+\.png)"|'([^']+\.png)')/g)) {
+          const out = m[2] ?? m[3];
+          if (out) writeFileSync(out, PNG.sync.write(png));
+        }
+        return { objectCount: 2, objects: [] };
+      },
+    };
+    const store = new SceneStore(root, fakeBlender);
+    const created = store.create("Castle valley", { local_path: refPath, label: "Main" });
+    await store.settled();
+
+    store.plan(created.id, {
+      summary: "Castle valley",
+      criteria: [{ id: "c1", description: "Castle on hill", severity: "blocker" }],
+      steps: ["Build"],
+      visualThreshold: 85,
+      graph: [
+        { id: "meadow_terrain", label: "Terrain", kind: "object", parentId: null, blenderObjectNames: ["Meadow"], description: "Hill", sceneRole: "terrain" },
+        { id: "castle_complex", label: "Castle", kind: "object", parentId: null, blenderObjectNames: ["Castle"], description: "Castle", sceneRole: "architecture" },
+        { id: "castle_keep", label: "Keep", kind: "part", parentId: "castle_complex", blenderObjectNames: ["Keep"], description: "Keep", sceneRole: "architecture" },
+      ],
+      assets: [
+        { nodeId: "meadow_terrain", kind: "structure", reason: "Terrain" },
+        { nodeId: "castle_complex", kind: "procedural_architecture", reason: "Castle" },
+        { nodeId: "castle_keep", kind: "procedural_architecture", reason: "Keep" },
+      ],
+      referenceAnchors: [
+        { id: "meadow_terrain", description: "Valley", targetBox: [0, 0.45, 1, 1] },
+        { id: "castle_complex", description: "Castle", targetBox: [0.2, 0.16, 0.68, 0.54] },
+      ],
+      referenceInventory: [
+        {
+          reference: "reference",
+          elements: [
+            { id: "e_terrain", label: "Terrain", visualTraits: "Valley", layer: "foreground", targetBox: [0, 0.45, 1, 1], nodeId: "meadow_terrain" },
+            { id: "e_castle", label: "Castle", visualTraits: "Stone castle", layer: "midground", targetBox: [0.2, 0.16, 0.68, 0.54], nodeId: "castle_complex" },
+            { id: "e_keep", label: "Keep", visualTraits: "Spire", layer: "midground", targetBox: [0.35, 0.16, 0.52, 0.42], nodeId: "castle_keep" },
+          ],
+        },
+      ],
+      referenceChecks: [
+        { id: "r1_terrain", reference: "reference", nodeId: "meadow_terrain", kind: "silhouette", targetPolygon: [[0, 0.45], [1, 0.45], [1, 1], [0, 1]], tolerance: 0.25 },
+        { id: "r1_castle", reference: "reference", nodeId: "castle_complex", kind: "silhouette", targetPolygon: [[0.2, 0.54], [0.24, 0.22], [0.64, 0.22], [0.68, 0.54]], tolerance: 0.25 },
+        { id: "r1_keep", reference: "reference", nodeId: "castle_keep", kind: "silhouette", targetPolygon: [[0.35, 0.42], [0.38, 0.16], [0.49, 0.16], [0.52, 0.42]], tolerance: 0.25 },
+      ],
+      workflow: {
+        stages: [
+          { name: "geometry", criterionIds: ["c1"], budget: 2 },
+          { name: "composition", criterionIds: ["c1"], budget: 4 },
+          { name: "final", criterionIds: ["c1"], budget: 1 },
+        ],
+      },
+    });
+    const scene = store.get(created.id);
+    scene.planOverlayInspected = ["reference"];
+    store.reviewGraph(created.id, {
+      checks: ["coverage", "hierarchy", "spatial", "stage_checklists"].map((id) => ({ id, passed: true, evidence: "OK" })),
+      referenceEvidence: [{ reference: "reference", observation: "OK" }],
+    });
+
+    // Simulate entering composition with spent=0 and BOTH a macro_composition blocker + macro_geometry major gap
+    scene.workflowIndex = 1;
+    scene.stage = "edit";
+    scene.iteration = 2;
+    scene.stageAllowances = {
+      geometry: { budget: 2, spent: 2 },
+      composition: { budget: 4, spent: 0 },
+      final: { budget: 1, spent: 0 },
+    };
+    scene.reviews.push({
+      iteration: 2,
+      phase: "composition",
+      inspectionId: "insp-comp-0",
+      criteria: [{ id: "c1", passed: false, evidence: "Castle too close" }],
+      observations: [],
+      visualScore: 62,
+      regressions: [],
+      repairable: true,
+      nextAction: "Calibrate camera and scale",
+      perceptualGaps: [
+        { id: "g-comp", regionBox: [0.2, 0.16, 0.68, 0.54], observation: "Castle too close", rootLayer: "macro_composition", severity: "blocker", correction: "Pull camera back", affectedNodeIds: ["castle_complex"], affectsCamera: true },
+        { id: "g-geom", regionBox: [0.35, 0.16, 0.52, 0.42], observation: "Keep parapet slightly off", rootLayer: "macro_geometry", severity: "major", correction: "Refine keep", affectedNodeIds: ["castle_keep"] },
+      ],
+      compositionDepthMetrics: [
+        { reference: "reference", severity: "severe_mismatch", nodeDrift: [{ nodeId: "castle_complex", status: "too_close" }], causalRouting: { preferOptimizeCamerasFirst: true } },
+      ] as unknown as never[],
+    });
+
+    // 1. Composition spent=0 + macro_composition blocker -> MUST NOT hijack into geometry backprop!
+    assert.equal(store.workflowState(scene).recommendedBackprop, undefined, "Composition with spent=0 / macro_composition blocker must not recommend geometry backprop prematurely");
+
+    // 2. Running scene_optimize(optimizeCameras=true) must enable grounded scale (allowScale=true) AND auto-enable allowRaySlideScale=true due to too_close depth drift!
+    await store.optimize(created.id, { optimizeCameras: true, movableNodeIds: ["castle_complex"] });
+    await store.settled();
+    assert.match(lastOptCode, /_scale_group_grounded/, "Composition optimizer must include ground-anchored uniform scale helper");
+    assert.match(lastOptCode, /\\"allowScale\\":true/, "Composition optimizer must enable allowScale by default");
+    assert.match(lastOptCode, /\\"allowRaySlideScale\\":true/, "Severe too_close depth drift must auto-enable allowRaySlideScale");
+
+    // 3. Once composition has spent >= 1 round AND macro_composition blockers / severe depth drift are resolved, remaining macro_geometry major SHOULD recommend geometry backprop!
+    const afterOpt = store.get(created.id);
+    afterOpt.stage = "edit";
+    afterOpt.stageAllowances!.composition!.spent = 1;
+    afterOpt.reviews.push({
+      iteration: afterOpt.iteration,
+      phase: "composition",
+      inspectionId: "insp-comp-1",
+      criteria: [{ id: "c1", passed: false, evidence: "Framing fixed; keep shape remains" }],
+      observations: [],
+      visualScore: 79,
+      regressions: [],
+      repairable: true,
+      nextAction: "Repair keep geometry",
+      perceptualGaps: [
+        { id: "g-geom", regionBox: [0.35, 0.16, 0.52, 0.42], observation: "Keep parapet slightly off", rootLayer: "macro_geometry", severity: "major", correction: "Refine keep", affectedNodeIds: ["castle_keep"] },
+      ],
+      compositionDepthMetrics: [
+        { reference: "reference", severity: "aligned", nodeDrift: [{ nodeId: "castle_complex", status: "aligned" }] },
+      ] as unknown as never[],
+    });
+    const backpropAfterComp = store.workflowState(afterOpt).recommendedBackprop;
+    assert.equal(backpropAfterComp?.targetPhase, "geometry", "After composition calibrates camera/depth, genuine remaining macro_geometry gaps must recommend geometry backprop");
+  } finally {
+    if (oldRefRoots === undefined) delete process.env.LOCAL_REFERENCE_ROOTS;
+    else process.env.LOCAL_REFERENCE_ROOTS = oldRefRoots;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

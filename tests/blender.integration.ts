@@ -16,6 +16,7 @@ import { testBoundedRevisionGuard } from "./bounded-revision.integration.js";
 import { testGuardPerformance } from "./guard-performance.integration.js";
 import { testExperienceLibrary } from "./experience.integration.js";
 import { testCoupledAppearancePipeline } from "./appearance-workflow.integration.js";
+import { testCompositionDepthPipeline } from "./composition-depth.integration.js";
 import { checkSceneTools } from "../scripts/check-mcp-tools.js";
 import { prepareSpatialTrial } from "./spatial.integration.js";
 import { testOpenWorldHolonPipeline, testCameraZoneHolonAndMaskBoxAlignment, testReferenceReconstructionV3Pipeline, testTopologyAssetRoutingV5Pipeline, testLocalGlobalFidelityV6Pipeline } from "./open-world-holon.integration.js";
@@ -933,10 +934,11 @@ bpy.context.scene.render.resolution_y = 64
   const referenceReconstructionV3 = await testReferenceReconstructionV3Pipeline(call, poll, new BlenderClient("127.0.0.1", blenderPort), root);
   const topologyAssetRoutingV5 = await testTopologyAssetRoutingV5Pipeline(call, poll, new BlenderClient("127.0.0.1", blenderPort), root);
   const localGlobalFidelityV6 = await testLocalGlobalFidelityV6Pipeline(call, poll, new BlenderClient("127.0.0.1", blenderPort), root);
+  const compositionDepth = await testCompositionDepthPipeline(call, poll, new BlenderClient("127.0.0.1", blenderPort), root);
   const coupledAppearance = await testCoupledAppearancePipeline(call, poll, root);
   const report = {
     status: "passed", tools: tools.tools.length, sceneId: id, relationSceneId: relationId, spatialScorerId: sharedSpatial.id,
-    reviewPreviewVerified: true, boundedRevisionCases, guardPerformance, openWorldHolon, cameraZoneAlignment, referenceReconstructionV3, topologyAssetRoutingV5, localGlobalFidelityV6, experienceLibrary, coupledAppearance,
+    reviewPreviewVerified: true, boundedRevisionCases, guardPerformance, openWorldHolon, cameraZoneAlignment, referenceReconstructionV3, topologyAssetRoutingV5, localGlobalFidelityV6, compositionDepth, experienceLibrary, coupledAppearance,
     blenderVersion: rendered.summary.blenderVersion, renderBytes: referenceBytes.length, glbBytes: bytes.length,
     checks: ["HTTP MCP initialization/tools/resource", "bearer authorization", "create/plan/edit/render/review/export/view", "provider GLB provenance and import gate (local fixture, no paid API)", "geometry/material/lighting/approved-camera scope rollback", "stable Scene Graph GLB mapping", "five Blender composition views and explicit approval", "lightweight job polling", "named-object inspection", "stale review rejection", "artifact access boundary", "HTTPS single and multi-view host-file transfer", "all reference images in scene_get", "auxiliary asset chunks and access tokens", "five ordered references and paired cameras in one Blender scene", "continued scene reference input", "failed-edit checkpoint recovery"],
   };

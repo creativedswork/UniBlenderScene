@@ -4,7 +4,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 
 export type AssetRequirement = {
   nodeId: string;
-  kind: "object" | "prototype" | "procedural_architecture" | "procedural_scatter" | "structure" | "existing" | "holon";
+  kind: "object" | "prototype" | "procedural_architecture" | "procedural_asset" | "procedural_scatter" | "structure" | "existing" | "holon";
   reason: string;
 };
 export type WorldBounds = {
@@ -183,6 +183,7 @@ export type ReferenceInventoryElement = {
   label: string;
   layer: "foreground" | "midground" | "background";
   targetBox: [number, number, number, number];
+  targetPolygon?: [number, number][];
   visualTraits: string;
   nodeId: string;
   distinctIdentity?: boolean;
@@ -212,6 +213,7 @@ const DISCRETE_ASSET_KINDS = new Set<AssetRequirement["kind"]>([
   "object",
   "prototype",
   "procedural_architecture",
+  "procedural_asset",
   "procedural_scatter",
 ]);
 
@@ -347,11 +349,20 @@ export function validateReferenceInventory(
         list.push(el);
         prominentByNode.set(targetNode.id, list);
       }
+      let targetPolygon: [number, number][] | undefined;
+      if (el.targetPolygon !== undefined) {
+        if (!Array.isArray(el.targetPolygon) || el.targetPolygon.length < 3 || el.targetPolygon.length > 32 ||
+            el.targetPolygon.some((pt) => !Array.isArray(pt) || pt.length !== 2 || !pt.every((v) => Number.isFinite(v) && v >= 0 && v <= 1))) {
+          throw new Error(`referenceInventory element "${el.id}" in ${view.reference} targetPolygon must have 3-32 normalized [x, y] points.`);
+        }
+        targetPolygon = el.targetPolygon.map(([x, y]) => [x, y] as [number, number]);
+      }
       return {
         id: el.id.trim(),
         label: el.label.trim(),
         layer: el.layer,
         targetBox: [...el.targetBox] as [number, number, number, number],
+        ...(targetPolygon ? { targetPolygon } : {}),
         visualTraits: el.visualTraits.trim(),
         nodeId: el.nodeId,
         ...(el.distinctIdentity !== undefined ? { distinctIdentity: el.distinctIdentity } : {}),
