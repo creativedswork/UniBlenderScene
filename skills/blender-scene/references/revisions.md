@@ -11,10 +11,19 @@ phase, status, iteration and `updatedAt` with a unique `requestId` in
 `scene_revise` (or `scene_plan_patch` for `plan_asset` gaps). Supply feedback,
 `sourceGapIds`, authorized `scopeNodeIds` and 1–8 additional rounds.
 
+- **Composition-first camera, scale & depth gate (do NOT prematurely backprop to `geometry`)**:
+  while in `composition`, if `composition` has remaining budget and either `spent === 0` or unresolved `macro_composition` blockers / `severe_mismatch` depth drift (`too_close`/`too_far`, `causalRouting.preferOptimizeCamerasFirst`) exist, **calibrate camera pose/lens, global object uniform scale, and depth spacing inside `composition` FIRST** via `scene_optimize(optimizeCameras=true, allowScale=true, allowRaySlideScale=true)` and `composition` `scene_edit` (which permits world location/rotation/scale on all objects plus terrain/scatter mesh edits). Never jump straight back into a camera-locked `geometry` revision before composition has corrected oversized subjects or wrong viewing distance—re-evaluate after camera & scale lock so geometry backprop only repairs genuine local mesh defects.
 - **Cross-stage structural backprop (`geometry` / `composition`)**: permitted
   from `materials_base`, `lighting_base`, `appearance`, or `final` within
-  `backpropBudget`. Only scoped geometry and local placement may change
-  (or cameras when `targetPhase: "composition"` and `allowCameraEdit: true`,
+  `backpropBudget`. Always re-ground directly on the original reference images
+  first (`scene_get images=references`, `images=alignment`, `images=depth_diff`,
+  and `images=local_crops` for scoped nodes) rather than patching old scripts
+  from evaluator text alone; treat evaluator findings as attention pointers and
+  rebuild scoped geometry/terrain from reference evidence (using
+  `scene_utils.build_depth_lifted_terrain`, `scene_utils.get_ref_anchor_volume`,
+  `scene_utils.sample_scatter_from_ref_regions`, and `scene_optimize(optimizeCameras=true)`)
+  whenever macro topology or perspective diverges. Only scoped geometry and local placement may change
+  (or cameras when `targetPhase` is `"geometry"` or `"composition"` and `allowCameraEdit: true`,
   still enforcing `lens ∈ [14, 120]mm` and `|shift| <= 0.08`). Unrelated
   objects, materials and lights stay frozen. The service remembers `returnPhase`,
   runs a zero-edit composition revalidation on close, checks cross-hop

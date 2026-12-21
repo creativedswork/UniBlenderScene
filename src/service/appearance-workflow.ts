@@ -1,5 +1,5 @@
 export const stageNames = [
-  "geometry", "composition", "materials_base", "lighting_base", "appearance", "materials", "lighting", "final",
+  "layout", "geometry", "composition", "materials_base", "lighting_base", "appearance", "materials", "lighting", "final",
 ] as const;
 export type StageName = typeof stageNames[number];
 export type AppearanceStage = "materials_base" | "lighting_base" | "appearance" | "materials" | "lighting";
@@ -12,8 +12,8 @@ export function isAppearanceStage(phase?: string | null): phase is AppearanceSta
 export function validStageOrder(names: readonly StageName[]): boolean {
   const coupled = names.some(name => ["materials_base", "lighting_base", "appearance"].includes(name));
   const order = coupled
-    ? ["geometry", "composition", "materials_base", "lighting_base", "appearance", "final"]
-    : ["geometry", "composition", "materials", "lighting", "final"];
+    ? ["layout", "geometry", "composition", "materials_base", "lighting_base", "appearance", "final"]
+    : ["layout", "geometry", "composition", "materials", "lighting", "final"];
   return names.length > 0 && names.at(-1) === "final" && new Set(names).size === names.length &&
     names.every((name, index) => order.includes(name) &&
       (index === 0 || order.indexOf(name) > order.indexOf(names[index - 1]!))) &&

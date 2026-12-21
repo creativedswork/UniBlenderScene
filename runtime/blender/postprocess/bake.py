@@ -326,7 +326,15 @@ def bake_procedural_materials(scene, lighting_enabled=True):
                 for other in geometry:
                     other.hide_render = False
                 isolated = False
+            saved_slot_mats = [sl.material for sl in obj.material_slots]
             obj.data = obj.data.copy()
+            obj.data.materials.clear()
+            for m in saved_slot_mats:
+                obj.data.materials.append(m)
+            for idx, sl in enumerate(obj.material_slots):
+                sl.link = "DATA"
+                if idx < len(saved_slot_mats):
+                    sl.material = saved_slot_mats[idx]
             for slot in obj.material_slots:
                 if slot.material:
                     slot.material = slot.material.copy()

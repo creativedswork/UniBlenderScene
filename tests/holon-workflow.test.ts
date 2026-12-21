@@ -551,7 +551,7 @@ test("writeGraphExport validates effect_only volume nodes and maps <holonId>::<c
     assert.deepEqual(exported.nodes.find((n) => n.id === "north_group")?.gltfNodeIndices, [1]);
     assert.equal(exported.nodes.find((n) => n.id === "valley_fog")?.status, "effect_only");
 
-    // Case 2: Missing volume effect in render-profile.json throws instead of silently passing
+    // Case 2: Missing volume effect in render-profile.json throws on final delivery export
     assert.throws(() => writeGraphExport(
       dir,
       2,
@@ -566,6 +566,33 @@ test("writeGraphExport validates effect_only volume nodes and maps <holonId>::<c
       [],
       [{ holonId: "north_village", nodeId: "north_group" }],
     ), /no exported volume effect/);
+
+    // Case 3: Structural preview (geometry/composition work preview) allows deferred effect_only nodes cleanly
+    writeFileSync(join(dir, "render-profile.json"), JSON.stringify({
+      version: 1,
+      previewMode: "structural",
+      camera: { name: "Camera", type: "PERSP", lens: 35 },
+      lights: [],
+      vfx: {},
+    }));
+    writeGraphExport(
+      dir,
+      2,
+      [
+        { id: "north_group", label: "North Village", kind: "group", parentId: null, blenderObjectNames: [], description: "Holon group", status: "built" },
+        { id: "god_ray_shafts", label: "God Ray Shafts", kind: "object", parentId: null, blenderObjectNames: ["God_Ray_Beams"], description: "Deferred to lighting_base", status: "effect_only", sceneRole: "volume_effect" },
+      ],
+      "awaiting_review",
+      [],
+      { blend: "best.blend", render: "best.png", kind: "best", purpose: "work", phase: "geometry" },
+      root,
+      [],
+      [{ holonId: "north_village", nodeId: "north_group" }],
+    );
+    const structuralGraph = JSON.parse(readFileSync(join(dir, "scene-graph.json"), "utf8")) as {
+      nodes: { id: string; status: string }[];
+    };
+    assert.equal(structuralGraph.nodes.find((n) => n.id === "god_ray_shafts")?.status, "effect_only");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -16,33 +16,43 @@ Route every non-group node through the asset workflow:
 
 | Topology | Route |
 | --- | --- |
-| Organic or curved standalone hero item | `object`, through a discovered 3D Provider |
+| Non-parametric organic or sculpted standalone hero item (clean crop) | `object`, through a discovered 3D Provider |
 | Multi-part building or architectural shell | `procedural_architecture`, Blender multi-mesh and modifiers |
-| Distinctive repeated discrete asset | `prototype`, Provider plus Collection Instances |
-| Dense ground cover | `procedural_scatter`, procedural clusters or Geometry Nodes |
+| Parameterized props, occluded/small background vegetation & rocks, or preflight-failed fallback (must pass Col 5 isolated prototype inspection) | `procedural_asset`, Blender procedural + Collection Instances (no Provider) |
+| Repeated visually prominent organic/sculpted prop or foreground/midground hero natural prototype (trees, weathered boulders with clean crop) | `prototype`, Provider plus Collection Instances |
+| Dense low ground cover (`<= 1.25 m` grass/wildflowers/pebbles) | `procedural_scatter`, procedural clusters or Geometry Nodes |
 | Continuous terrain, environment field or attached trim | `structure`; inspected existing geometry uses `existing` |
 
 Do not merge distinct subjects into one omnibus node or prototype. Large
 buildings occupying at least 8% of the image need distinctive child `part`
-nodes. Use the asset reference for Provider discovery, reference crops, approval
-and import requirements; use Blender code guidance for execution thresholds.
-The service bundles no Provider or credentials.
+nodes. When listing elements in `referenceInventory`, prefer tight
+`targetPolygon` silhouettes (3–32 points) for irregular objects (terrain,
+mountain flanks, foreground boulders, trees, shrubs, flower patches, buildings),
+and split spatially separated clusters (such as left and right distant mountain
+wings occluded by a central castle, or separate foreground shrubs) into multiple
+inventory elements mapping to the same `nodeId` rather than drawing one wide
+rectangle across unrelated subjects. Use the asset reference for Provider
+discovery, reference crops, approval and import requirements; use Blender code
+guidance for execution thresholds. The service bundles no Provider or credentials.
 
 ## Observable targets and stages
 
 Freeze the target, 1–12 observable criteria with unique IDs and severities,
 bounded implementation steps and a visual threshold from 0 to 100.
-For reconstruction, order geometry → composition → `materials_base` →
-`lighting_base` → `appearance` → final; composition user confirmation cannot
+For reconstruction, order `layout` → `geometry` → `composition` → `materials_base` →
+`lighting_base` → `appearance` → final (plans starting directly at `geometry`
+remain supported for backward compatibility); composition user confirmation cannot
 be disabled. Read [appearance workflow](appearance-workflow.md) for basic
 materials, basic lighting and joint refinement. Example finite budgets are
-5, 3, 2, 2, 3 and 2 rounds respectively, applied to the whole scene.
+2, 5, 3, 2, 2, 3 and 2 rounds respectively, applied to the whole scene.
 New appearance plans include all three appearance stages and at least one
 observable `scope: "global"` criterion; final covers every criterion.
 
-Geometry and composition criteria test shape, dimensions, placement, occlusion
-and camera in gray evidence. Material/color and lighting criteria use appearance
-renders. Give defining features their own criteria and include them in
+Layout criteria verify coarse 3D spatial massing, physical scale, support height,
+front-to-back depth order and rough camera framing (relaxed proxy gate; no
+`local_crops` or fine silhouette IoU blocking). Geometry and composition criteria
+test shape, dimensions, placement, occlusion and camera in gray evidence. Material/color
+and lighting criteria use appearance renders. Give defining features their own criteria and include them in
 composition when framing can change their visibility. Describe a requested
 lighting effect by its visible result and the camera showing it. Add earlier
 structural criteria only for geometry it depends on, such as an opening or lamp
@@ -67,14 +77,15 @@ effects, use [appearance targets](appearance-workflow.md) and bind the criterion
 to the first lighting review and subsequent appearance reviews. Use a global
 criterion when an effect defines the overall frame.
 
-The first edit follows a **Camera-First Proxy Blockout**: lock each paired
-camera's lens, elevation, pitch and horizon against the reference alongside a
-recognizable full-scene blockout of every major subject and ground, before
-investing in fine local detail. Keep camera 1 active and preserve camera names.
-Assign simple unlit/flat semantic base colors to major architectural and ground
-regions so `alignment` and `local_crops` expose facade/proportion mismatches
-before composition freezes structure. Later edits refine bounded parts without
-deleting the complete composition.
+The `layout` stage (first 1–2 edits) executes the **Camera-First Proxy Blockout**:
+lock each paired camera's rough lens, elevation, pitch and horizon against the
+reference alongside coarse 3D massing proxies and rough ground for every major
+subject, before generating Provider GLBs or investing in fine local detail.
+Keep camera 1 active and preserve camera names. Passing `layout` freezes
+`scene.layoutAnchors` (world dimensions, `minZ`, camera distance and facing yaw)
+and automatically advances to `geometry`, where scripts read
+`scene_utils.get_layout_anchor(node_id)` to build/import high-fidelity assets at
+the anchored world scale without deleting the layout framework.
 
 ## World layout
 

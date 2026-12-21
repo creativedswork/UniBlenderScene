@@ -412,7 +412,8 @@ test("Task 3: geometry phase runs reference checks, prefers textured alignment p
       nodeId: "trees", providers: ["canova"], provider: "canova", taskId: "t_tree", artifactPath: treeGlb, evidence: "ok",
     });
 
-    // Iteration 1 in geometry: measurements MUST already run, texturedFile MUST be populated, and IoU=0.25 MUST block geometry exit!
+    // Iteration 1 in geometry: measurements are recorded for diagnostics, texturedFile is populated,
+    // and uncalibrated 2D silhouette IoU=0.25 must NOT block geometry exit once isolated 3D asset criteria pass.
     store.edit(scene.id, "pass");
     await store.settled();
     const geomMeasurements = scene.inspection?.summary.referenceMeasurements as { id: string; maxError?: number }[] | undefined;
@@ -426,40 +427,90 @@ test("Task 3: geometry phase runs reference checks, prefers textured alignment p
     store.review(scene.id, {
       iteration: 1,
       inspectionId: scene.inspection!.id,
-      criteria: [{ id: "c1", passed: true, evidence: "Built" }],
-      referenceEvidence: [{ reference: "reference", observation: "Slope too flat", matches: true }],
+      criteria: [{ id: "c1", passed: true, evidence: "Isolated 3D assets verified" }],
+      referenceEvidence: [{ reference: "reference", observation: "3D asset shapes match reference", matches: true }],
+      observations: [{
+        criterionId: "c1", nodeId: "terrain", referenceView: "reference", target: "Terrain mesh", actual: "Built",
+        evidence: "local_crops", sceneEvidence: "Isolated mesh clean",
+      }],
+      visualScore: 85,
+      regressions: [],
+      repairable: true,
+      nextAction: "Advance to composition for camera and silhouette alignment",
+    });
+    assert.equal(store.workflowState(scene).phase, "composition", "Uncalibrated 2D silhouette IoU=0.25 must not block geometry exit!");
+
+    // Iteration 2 in composition: IoU=0.25 MUST block composition exit and surface 2D->3D alignment deltas!
+    store.edit(scene.id, "pass");
+    await store.settled();
+    const okAlignment = (scene.plan?.referenceAnchors ?? []).map((anchor) => ({
+      id: anchor.id,
+      renderBox: anchor.targetBox,
+      evidence: "Anchor measured in composition",
+    }));
+    store.review(scene.id, {
+      iteration: 2,
+      inspectionId: scene.inspection!.id,
+      criteria: [{ id: "c1", passed: true, evidence: "Assets built" }],
+      referenceEvidence: [{ reference: "reference", observation: "Slope too flat in primary camera", matches: true }],
+      referenceAlignment: okAlignment,
       observations: [{
         criterionId: "c1", nodeId: "terrain", referenceView: "reference", target: "Diagonal slope", actual: "Flat",
-        evidence: "Render", sceneEvidence: "IoU=0.25",
+        evidence: "alignment", sceneEvidence: "IoU=0.25",
       }],
       visualScore: 85,
       regressions: [],
       repairable: true,
       nextAction: "Tilt slope to match diagonal silhouette",
     });
-    assert.equal(scene.stage, "edit", "Coarse silhouette failure (IoU=0.25) must block geometry exit and loop back to edit!");
-    assert.equal(scene.workflowIndex, 0, "Must remain in geometry stage");
+    assert.equal(scene.stage, "edit", "Silhouette failure (IoU=0.25) must block composition exit and loop back to edit!");
+    assert.equal(store.workflowState(scene).phase, "composition", "Must remain in composition stage");
     assert.deepEqual(scene.remainingGaps, ["reference_check:slope_sil"]);
-
-    // Iteration 2 in geometry: fix slope so IoU = 0.72 (maxError = 0.28 <= 0.45 coarse gate) -> advances to composition!
     currentIou = 0.72;
+
+    // Iteration 3 in composition: if Camera 1 is occluded (black screen), failing review accepts [0,0,0,0] anchor boxes
+    // with alignmentMaxError=1 and returns to edit, while a passing review still rejects [0,0,0,0].
     store.edit(scene.id, "pass");
     await store.settled();
-    store.review(scene.id, {
-      iteration: 2,
+    assert.equal(scene.stage, "review");
+    const zeroAlignment = (scene.plan?.referenceAnchors ?? []).map((anchor) => ({
+      id: anchor.id,
+      renderBox: [0, 0, 0, 0] as [number, number, number, number],
+      evidence: "Occluded by foreground mountain mesh in primary camera",
+    }));
+    assert.throws(() => store.review(scene.id, {
+      iteration: 3,
       inspectionId: scene.inspection!.id,
-      criteria: [{ id: "c1", passed: true, evidence: "Diagonal slope matches coarse silhouette" }],
-      referenceEvidence: [{ reference: "reference", observation: "Diagonal slope aligned", matches: true }],
+      criteria: [{ id: "c1", passed: true, evidence: "Claimed pass despite occlusion" }],
+      referenceEvidence: [{ reference: "reference", observation: "Visible", matches: true }],
+      referenceAlignment: zeroAlignment,
       observations: [{
-        criterionId: "c1", nodeId: "terrain", referenceView: "reference", target: "Diagonal slope", actual: "Diagonal",
-        evidence: "Render", sceneEvidence: "IoU=0.72",
+        criterionId: "c1", nodeId: "terrain", referenceView: "reference", target: "Diagonal slope", actual: "Occluded",
+        evidence: "Render", sceneEvidence: "Zero visible pixels",
       }],
-      visualScore: 88,
+      visualScore: 90,
       regressions: [],
       repairable: true,
-      nextAction: "Proceed to composition camera refinement",
+      nextAction: "None",
+    }), /valid normalized render box/);
+    store.review(scene.id, {
+      iteration: 3,
+      inspectionId: scene.inspection!.id,
+      criteria: [{ id: "c1", passed: false, evidence: "Main camera occluded by mountain mesh" }],
+      referenceEvidence: [{ reference: "reference", observation: "Main view blocked by mountain", matches: false }],
+      referenceAlignment: zeroAlignment,
+      observations: [{
+        criterionId: "c1", nodeId: "terrain", referenceView: "reference", target: "Diagonal slope", actual: "Occluded",
+        evidence: "Render", sceneEvidence: "Zero visible pixels",
+        reason: "Camera 1 backed into mountains mesh", correction: "Move Camera 1 inside valley", acceptance: "Castle and slope visible in Camera 1",
+      }],
+      visualScore: 20,
+      regressions: ["Main camera occluded"],
+      repairable: true,
+      nextAction: "Move Camera 1 inside valley",
     });
-    assert.equal(store.workflowState(scene).phase, "composition", "Passing coarse silhouette gate in geometry advances to composition!");
+    assert.equal(scene.stage, "edit", "Failing review with [0,0,0,0] occluded anchors must unlock back to edit");
+    assert.equal(scene.reviews.at(-1)?.alignmentMaxError, 1);
   } finally {
     if (oldRefRoots === undefined) delete process.env.LOCAL_REFERENCE_ROOTS;
     else process.env.LOCAL_REFERENCE_ROOTS = oldRefRoots;

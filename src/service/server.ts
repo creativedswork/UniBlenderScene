@@ -11,7 +11,7 @@ import { z } from "zod";
 import { hasReferenceSource, REFERENCE_ASSETS, SceneStore, type ImageBox, type Scene } from "./store.js";
 import { proposalSchema, replaySchema, retrospectiveSchema } from "./experience.js";
 import { appearanceCandidateSchema, leapCodeSchema, tweakCode, tweaksSchema } from "./appearance.js";
-import { buildLocalCropsPanel, referenceOverlay, type ImagePoint } from "./reference-checks.js";
+import { buildContourDiffPanel, buildLocalCropsPanel, referenceOverlay, type ImagePoint, type ReferenceMeasurement } from "./reference-checks.js";
 import { stageNames } from "./appearance-workflow.js";
 import { readViewerResource, WIDGET_FILE, WIDGET_MIME, WIDGET_URI } from "./viewer-resource.js";
 import { hasAttachment } from "./reference-input.js";
@@ -153,7 +153,7 @@ const visualObservationSchema = z.object({
   dimension: z.enum(["surface_character", "medium_space", "lighting_optics", "micro_dressing"]),
   observation: z.string().trim().min(1).max(2000),
   regionBox: imageBox,
-  ownerStage: z.enum(["geometry", "materials_base", "lighting_base", "appearance"]),
+  ownerStage: z.enum(["layout", "geometry", "materials_base", "lighting_base", "appearance"]),
   mappedNodeIds: z.array(z.string().min(1).max(100)).max(20).optional(),
 });
 const recalledMemoryAuditItemSchema = z.object({
@@ -186,6 +186,7 @@ const referenceInventoryElementSchema = z.object({
   label: z.string().trim().min(1).max(200),
   layer: z.enum(["foreground", "midground", "background"]),
   targetBox: imageBox,
+  targetPolygon: z.array(imagePoint).min(3).max(32).optional().describe("Optional tight normalized contour polygon [x, y][] hugging the visible silhouette of this region (preferred over coarse rectangles for irregular terrain, distant mountain flanks, boulders, trees, shrubs, flowers, and architecture). For split regions occluded in the middle (e.g. left and right distant mountain flanks behind a castle), emit separate inventory elements with separate tight polygons instead of one wide rectangle cutting across the center subject."),
   visualTraits: z.string().trim().min(1).max(1000),
   nodeId: z.string().min(1).max(100),
   distinctIdentity: z.boolean().optional().describe("Set true for named or visually unique characters, storefronts, signs, or landmarks that must never be cloned into a shared prototype node."),
@@ -318,18 +319,23 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       relations: jsonOr(z.array(relationNode).max(500)).optional().describe("Independent relation nodes linking graph objects by explicit roles. Bind criterionIds to stages that must verify the relation. Numeric tolerances/spacing use Blender world units. Support requires subject/support roles and axis=z; alignment compares center coordinates; spacing compares sorted center gaps on axis. Semantic covers unsupported visual constraints. Skill relations require an active exact spatial_score id/hash, minScore and numeric parameters. Existing numeric types automatically pin active spatial-support/alignment/spacing rewards. Read blender-spatial for scoring and bounded search. Omit for legacy plans. Also accepts a JSON-encoded string."),
       assets: z.array(z.object({
         nodeId: z.string().min(1),
-        kind: z.enum(["object", "prototype", "procedural_architecture", "procedural_scatter", "structure", "existing", "holon"]),
+        kind: z.enum(["object", "prototype", "procedural_architecture", "procedural_asset", "procedural_scatter", "structure", "existing", "holon"]),
         reason: z.string().min(1).max(2000),
-      })).max(500).describe("Four-way topology asset routing: kind=object for standalone organic/curved hero items (characters, creatures, vehicles, bespoke hero props) via 3D Provider; kind=procedural_architecture for multi-part buildings, castles, bridges, walls, and storefronts built with multi-mesh/modifier Blender geometry (never stuff whole buildings into one Provider GLB); kind=prototype for midground distinct tree/boulder prototypes via 3D Provider + Collection Instances, or kind=procedural_scatter (with sceneRole=scatter_layer) for high-density grass/wildflower/pebble fields via Blender Geometry Nodes/Collection Instances; kind=structure for continuous terrain/envelopes/attached parts; kind=holon for delegated holon groups."),
+      })).max(500).describe("Topology- and crop-aware asset routing: kind=object for standalone non-parametric organic/sculpted hero items (characters, creatures, vehicles, statues, ornate furniture, bespoke hero props) with a clean, unoccluded reference crop via 3D Provider; kind=prototype for repeated distinctive organic/ornate props with a clean reference crop via 3D Provider + Collection Instances (NOT ordinary foliage/trees/shrubs or natural boulders); kind=procedural_architecture for multi-part buildings, castles, windmills, bridges, walls, and storefronts built with multi-mesh/modifier Blender geometry; kind=procedural_asset for Blender-procedural discrete assets & natural prototypes with Collection Instances and no height cap (broadleaf/conifer trees, shrubs, bushes, natural boulders/rocks, wooden fences/simple geometric props, plus Image-to-3D candidates whose reference crop is too small/occluded/blended with background or fails preflight); kind=procedural_scatter (with sceneRole=scatter_layer, <=1.25m) for dense low ground-cover grass/wildflowers/pebbles; kind=structure for continuous terrain/envelopes/volume effects/attached parts; kind=holon for delegated holon groups."),
       referenceConsistency: z.enum(["strict_euclidean", "primary_anchored"]).optional().describe("Required for multi-view reference reconstructions: strict_euclidean when all images are exact views of one rigid 3D space (CAD/multi-photo/game captures); primary_anchored when auxiliary AI concept/illustration views have perspective drift (primary view anchors 1:1 silhouette/box, auxiliary views scale tolerance by 1.5x or use pairedReference Camera-Zone Holons)."),
-      referenceInventory: jsonOr(z.array(referenceInventoryViewSchema).min(1).max(6)).optional().describe("Required for multi-subject reference reconstructions (>=5 non-group nodes). World plans may send a selective inventory. List visual elements by reference view (foreground, midground, background) with normalized targetBox, visualTraits (blade count, text, outfit, roof asymmetry), distinctIdentity flag (blocks lumping unique characters/signs into one shared node), and exact Scene Graph nodeId mapping. In reconstruction, prominent foreground/midground elements (box area >= 2%) in paired views require box/silhouette referenceChecks. Also accepts a JSON-encoded string."),
+      referenceInventory: jsonOr(z.array(referenceInventoryViewSchema).min(1).max(6)).optional().describe("Required for multi-subject reference reconstructions (>=5 non-group nodes). World plans may send a selective inventory. List visual elements by reference view (foreground, midground, background) with normalized targetBox, optional tight targetPolygon (3-32 normalized [x,y] points — supply tight polygons for irregular shapes like terrain, mountain flanks, boulders, trees, shrubs, flower clusters, and buildings, and split separated left/right clusters into multiple elements rather than one rectangle spanning across unrelated subjects), visualTraits (blade count, text, outfit, roof asymmetry), distinctIdentity flag (blocks lumping unique characters/signs into one shared node), and exact Scene Graph nodeId mapping. In reconstruction, prominent foreground/midground elements (box area >= 2%) in paired views require box/silhouette referenceChecks. Also accepts a JSON-encoded string."),
+      excludedRegions: jsonOr(z.array(z.object({
+        reference: z.enum(REFERENCE_ASSETS),
+        box: imageBox,
+        reason: z.string().trim().min(1).max(1000),
+      })).max(24)).optional().describe("Optional normalized image boxes on auxiliary reference views marking explicitly excluded multi-view conflicts (e.g., an AI-hallucinated landmark placed on the wrong side in View 3) so depth_diff masks those regions instead of injecting false depth-mismatch hotspots. Also accepts a JSON-encoded string."),
       visualObservations: jsonOr(z.array(visualObservationSchema).max(40)).optional().describe("Optional 4-dimension domain-agnostic visual observations (surface_character, medium_space, lighting_optics, micro_dressing) spotted in reference views with regionBox and ownerStage. Also accepts a JSON-encoded string."),
       recalledMemoryAudit: jsonOr(z.array(recalledMemoryAuditItemSchema).max(40)).optional().describe("Required when learning.recalledChecklists returns active long-term visual_checklist items for this scene: audit each recalled item as applied or not_applicable with a concise reason. Also accepts a JSON-encoded string."),
       holons: jsonOr(z.array(holonSpecSchema).min(1).max(64)).optional().describe("Optional open-world Holon decomposition binding group graph nodes to bounded 3D sub-regions, spatial ports and cropped reference patches. Also accepts a JSON-encoded string."),
       workflow: jsonOr(z.object({
         stages: z.array(z.object({ name: z.enum(stageNames),
-          criterionIds: z.array(z.string().min(1)).min(1), budget: z.number().int().min(1).max(8) })).min(1).max(6)
-          .describe("New appearance workflow: geometry, composition, materials_base, lighting_base, appearance, final. Base materials establish semantic regions; base lighting and appearance allow material/light feedback. Legacy materials/lighting plans remain supported; never mix the two sequences."),
+          criterionIds: z.array(z.string().min(1)).min(1), budget: z.number().int().min(1).max(8) })).min(1).max(8)
+          .describe("Recommended workflow: layout, geometry, composition, materials_base, lighting_base, appearance, final (lightweight 3D proxy layout anchors scale/facing/cameras -> isolated per-asset geometry -> full-mesh composition -> appearance -> final). Plans starting at geometry remain supported for backward compatibility; never mix coupled appearance and legacy materials/lighting sequences."),
         compositionApproval: z.boolean().optional(),
       })).optional(),
       referenceAnchors: jsonOr(z.array(z.object({ id: z.string().min(1).max(80), description: z.string().min(1).max(2000), targetBox: imageBox })).min(2).max(8)).optional().describe("Camera/composition boxes in the stored primary reference only. Optional in world mode and diagnostic unless the primary view is required. Also accepts a JSON-encoded string."),
@@ -373,7 +379,7 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       addNodes: jsonOr(z.array(graphNode).max(100)).optional(),
       replaceAssets: jsonOr(z.array(z.object({
         nodeId: z.string().min(1),
-        kind: z.enum(["object", "prototype", "procedural_architecture", "procedural_scatter", "structure", "existing", "holon"]),
+        kind: z.enum(["object", "prototype", "procedural_architecture", "procedural_asset", "procedural_scatter", "structure", "existing", "holon"]),
         reason: z.string().min(1).max(2000),
       })).max(100)).optional(),
       upsertReferenceInventory: jsonOr(z.array(referenceInventoryViewSchema).max(6)).optional(),
@@ -383,7 +389,7 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   }, ({ sceneId, ...patch }) => guarded(() => result(store.planPatch(sceneId, patch))));
   server.registerTool("scene_asset_strategy", {
     title: "Record object or prototype provider result",
-    description: "Required before geometry mutation ONLY for kind=object (standalone organic/hero props) or kind=prototype (discrete midground prototypes). procedural_architecture and procedural_scatter do not call scene_asset_strategy. When the scene has referenceInventory, image-to-3D Provider generation MUST supply referenceCrop {sourceReference, cropBox, cropPath} cropped directly from the supplied reference image (never substitute text-to-image renders). Record provider IDs (tool IDs or skill:<name>), task ID and downloaded local GLB.",
+    description: "Required before geometry mutation ONLY for kind=object (standalone organic/sculpted hero items) or kind=prototype (repeated ornate/organic Provider props). procedural_architecture, procedural_asset, and procedural_scatter do not call scene_asset_strategy. When the scene has referenceInventory, image-to-3D Provider generation MUST supply referenceCrop {sourceReference, cropBox, cropPath} cropped directly from the supplied reference image (never substitute text-to-image renders). Record provider IDs (tool IDs or skill:<name>), task ID and downloaded local GLB.",
     inputSchema: { ...idSchema, nodeId: z.string().min(1), providers: z.array(z.string().min(1)).max(100), evidence: z.string().min(1).max(4000),
       discovery: z.object({ tools: z.string().trim().min(1).max(4000), skills: z.string().trim().min(1).max(4000) }).optional(),
       provider: z.string().min(1).optional(), taskId: z.string().min(1).optional(), artifactPath: z.string().min(1).optional(),
@@ -430,14 +436,29 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   }, ({ sceneId, inspectionId, targetId, diagnostic }) =>
     guarded(() => result(store.requestAppearanceEvidence(sceneId, inspectionId, targetId, diagnostic))));
   server.registerTool("scene_optimize", {
-    title: "Optimize spatial layout with pinned Python scores",
-    description: "Run bounded coordinate search over explicitly movable graph nodes during geometry/composition. Translates in world XYZ and optionally rotates around world Z. Uses current-stage relations and the plan-pinned Python scoring library. Runs through scene_edit, consumes one existing edit allowance, checkpoints, renders, and requires normal visual/relation review. Does not expand revision scope, change the camera, grant rounds, or approve composition. Validated inactive candidate overrides are local trials; frozen scores still govern review and already passing frozen relations are preserved. Semantic-only plans cannot drive search.",
-    inputSchema: { ...idSchema, movableNodeIds: z.array(z.string().min(1)).min(1).max(30),
-      translationStep: z.number().positive().max(1000), passes: z.number().int().min(1).max(8).default(3),
-      rotationStepDegrees: z.number().min(0).max(45).default(0),
+    title: "Optimize spatial layout or reference-backed camera composition",
+    description: "Run bounded numerical search during layout/geometry/composition. Two modes: (1) Spatial layout mode (default, requires movableNodeIds and translationStep): coordinate search over movable graph nodes against plan-pinned Python spatial relations (does not change cameras). (2) Camera & composition mode (optimizeCameras=true): fast Blender BVH numerical solver optimizing paired perspective cameras (coupled dolly-zoom, height-pitch, orbit-yaw, lens, and XYZ moves) plus optional movableNodeIds jointly against frozen referenceChecks (box/silhouette/point) and cached monocular reference depth maps (skyline, near/far perspective ratio, pairwise ordering). Runs through scene_edit, consumes one existing edit allowance, checkpoints, renders, and requires normal visual/depth review. Respects revision scope and allowCameraEdit.",
+    inputSchema: {
+      ...idSchema,
+      optimizeCameras: z.boolean().optional().describe("Set true to run the coupled dolly-zoom camera + composition numerical optimizer against frozen referenceChecks and reference depth maps."),
+      references: z.array(z.enum(REFERENCE_ASSETS)).min(1).max(6).optional().describe("Optional subset of paired reference views to optimize when optimizeCameras=true (defaults to all required paired views)."),
+      cameraStep: z.number().positive().max(200).optional().describe("Optional initial camera translation step in Blender units when optimizeCameras=true (auto-scaled from subject distance if omitted)."),
+      lensStepMm: z.number().min(0).max(40).optional().describe("Initial focal-length step in mm when optimizeCameras=true (default 6.0, clamped to [14, 120]mm)."),
+      movableNodeIds: z.array(z.string().min(1)).max(30).optional().describe("Distinct non-group graph nodes allowed to move. Required when optimizeCameras is false/omitted; optional when optimizeCameras=true."),
+      translationStep: z.number().positive().max(1000).optional().describe("Initial node translation step in world units. Required in spatial layout mode; optional (default 6.0) when optimizeCameras=true."),
+      passes: z.number().int().min(1).max(8).optional().describe("Coarse-to-fine halving passes (default 3 for spatial mode, 4 for optimizeCameras mode; max 6 in optimizeCameras mode)."),
+      rotationStepDegrees: z.number().min(0).max(45).optional().describe("Initial rotation step in degrees (default 0 for spatial mode, 4 for optimizeCameras mode)."),
+      lhsSamples: z.number().int().min(0).max(64).optional().describe("Latin Hypercube multi-start samples for camera pose screening (default 32 when optimizeCameras=true; 0 disables LHS)."),
+      isoPrimaryRaySlide: z.boolean().optional().describe("Enable Iso-Primary-View Ray-Slide moves for movableNodeIds to preserve primary-view 2D projection while fixing auxiliary views."),
+      allowRaySlideScale: z.boolean().optional().describe("Allow uniform distance-proportional scaling during Iso-Primary-View Ray-Slide (auto-enabled when depth diagnostics report severe mismatch or too_close/too_far drift)."),
+      strictIsoPrimaryRaySlide: z.boolean().optional().describe("Restrict movableNodeIds strictly to the primary-camera ray manifold."),
+      allowScale: z.boolean().optional().describe("Allow bounded ground-anchored uniform scaling (0.65x-1.45x around bottom-center pivot) for movable non-terrain nodes during composition optimization (default true)."),
+      scaleStep: z.number().min(0.02).max(0.35).optional().describe("Initial uniform scale step fraction when allowScale=true (default 0.12, halved each pass)."),
+      deformMode: z.enum(["rbf_surface", "ffd_lattice"]).optional().describe("Optional low-frequency non-rigid deformation mode after pose optimization: rbf_surface (6-12 normal RBF centers) or ffd_lattice (3x3x3 Lattice FFD)."),
+      deformNodeIds: z.array(z.string().min(1)).max(8).optional().describe("Target graph nodeIds for deformMode."),
       scorerOverrides: z.array(z.object({ relationId: z.string().min(1), id: z.string().min(1), hash: z.string().regex(/^[a-f0-9]{64}$/) })).max(100).optional(),
     }, annotations: { ...write, openWorldHint: true },
-  }, ({ sceneId, ...options }) => guarded(() => result(store.optimize(sceneId, options))));
+  }, ({ sceneId, ...options }) => guarded(async () => result(await store.optimize(sceneId, options))));
   server.registerTool("scene_extract_substrate", {
     title: "Extract open-world holon substrate subscene",
     description: "After building the shared terrain/road/water substrate in a reviewed parent scene with holons, slice the bounded substrate patch [min - groundMargin, max + groundMargin], translate to localOrigin (0,0,0), lock Substrate_Reference_Patch against tampering, crop local reference patches without upscaling, and create a dedicated child holon scene with Holon_Main_Camera. Updates holon.childSceneId on the parent plan. Async: poll the returned child sceneId with scene_get images=none.",
@@ -458,15 +479,15 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   }, ({ sceneId, items }) => guarded(() => result(store.assemble(sceneId, items))));
   server.registerTool("scene_get", {
     title: "Inspect scene and rendered evidence",
-    description: "Read authoritative workflowState, recentTrajectory and current inspection. Use images=render for the main render, references for inputs, local_crops for 1:1 local reference-vs-render asset crop comparison panels (required before accepting geometry on inventory-backed scenes), alignment for the reference-check overlay (primary by default; required before accepting composition/final on inventory-backed scenes), review_views for the five gray structural views, appearance for active candidates, none for metadata, or all for render and references. Use images=camera with referenceName for a paired render. objectName inspects one Blender object alone or with images=none. scopeNodeId filters summary objects to one Scene Graph subtree and objectOffset paginates large scenes (300 objects per page). Poll with images=none during jobs.",
+    description: "Read authoritative workflowState, recentTrajectory and current inspection. Use images=render for the main render, references for inputs, local_crops for 1:1 local reference-vs-render asset crop comparison panels (required before accepting geometry on inventory-backed scenes), alignment for the reference-check overlay (primary by default; required before accepting composition/final on inventory-backed scenes), depth_diff for 1:1 reference-vs-render 3D depth maps and signed depth residual heatmap (required before accepting composition on inventory-backed scenes), review_views for the five gray structural views, appearance for active candidates, none for metadata, or all for render and references. Use images=camera with referenceName for a paired render. objectName inspects one Blender object alone or with images=none. scopeNodeId filters summary objects to one Scene Graph subtree and objectOffset paginates large scenes (300 objects per page). Poll with images=none during jobs.",
     inputSchema: {
       ...idSchema, objectName: z.string().min(1).max(256).optional(), referenceName: z.enum(REFERENCE_ASSETS).optional(),
       scopeNodeId: z.string().min(1).max(100).optional(),
       objectOffset: z.number().int().min(0).max(100000).optional(),
       cropOffset: z.number().int().min(0).max(500).optional()
         .describe("0-based item offset for paginated images=local_crops (8 items per page)."),
-      images: z.enum(["none", "render", "references", "reference_grid", "plan_overlay", "asset_preflight", "camera", "alignment", "local_crops", "global_diff", "appearance", "appearance_evidence", "material_diagnostic", "review_views", "all"]).optional()
-        .describe("Use reference_grid for 0.1-step coordinate grid over a reference, plan_overlay to verify frozen referenceInventory/referenceChecks/appearanceTargets drawn on the reference before scene_plan_review, asset_preflight (with scopeNodeId) to inspect a downloaded GLB four-view vs referenceCrop before assembly, local_crops (with optional cropOffset) for paginated 1:1 asset comparisons, material_diagnostic under neutral lights, and global_diff for 1:1 reference/render/residual heatmap."),
+      images: z.enum(["none", "render", "references", "reference_grid", "plan_overlay", "asset_preflight", "camera", "alignment", "depth_diff", "local_crops", "global_diff", "appearance", "appearance_evidence", "material_diagnostic", "review_views", "all"]).optional()
+        .describe("Use reference_grid for 0.1-step coordinate grid over a reference, plan_overlay to verify frozen referenceInventory/referenceChecks/appearanceTargets drawn on the reference before scene_plan_review, asset_preflight (with scopeNodeId) to inspect a downloaded GLB four-view vs referenceCrop before assembly, local_crops (with optional cropOffset) for paginated 1:1 asset comparisons, depth_diff for 1:1 monocular reference depth vs Blender Z-depth and signed residual heatmap in composition/geometry, material_diagnostic under neutral lights, and global_diff for 1:1 reference/render/residual heatmap."),
       appearanceTargetId: appearanceId.optional().describe("Select one planned target when reading images=appearance_evidence."),
       viewerState: z.boolean().optional().describe("Return the compact preview state with images=none."),
     }, annotations: read, _meta: { "openai/widgetAccessible": true },
@@ -487,8 +508,8 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
     } else if ((scopeNodeId || objectOffset !== undefined) && (referenceName || images && images !== "none")) {
       throw new Error("Use scopeNodeId or objectOffset with images=none (or scopeNodeId with images=asset_preflight).");
     }
-    if (referenceName && images && !["references", "reference_grid", "plan_overlay", "camera", "alignment", "local_crops", "global_diff", "appearance"].includes(images)) {
-      throw new Error("Select a reference with images=references, reference_grid, plan_overlay, camera, alignment, local_crops, global_diff, or appearance.");
+    if (referenceName && images && !["references", "reference_grid", "plan_overlay", "camera", "alignment", "depth_diff", "local_crops", "global_diff", "appearance"].includes(images)) {
+      throw new Error("Select a reference with images=references, reference_grid, plan_overlay, camera, alignment, depth_diff, local_crops, global_diff, or appearance.");
     }
     if (images === "camera" && !referenceName) throw new Error("Select referenceName for the matched camera render.");
     const scene = store.get(sceneId);
@@ -501,10 +522,22 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
     if (scene.job && ["queued", "running"].includes(scene.job.status)) return output;
     if (images === "asset_preflight" && scopeNodeId) {
       const preflight = await store.assetPreflightEvidence(sceneId, scopeNodeId);
+      const yawText = preflight.metrics.bestYawDeg !== undefined
+        ? `, bestYaw=${preflight.metrics.bestYawDeg}deg (${preflight.metrics.bestYawRad}rad, conf=${preflight.metrics.yawConfidence ?? "?"})`
+        : "";
+      const normText = preflight.metrics.openBoundaryRatio !== undefined
+        ? `, openBoundary=${(preflight.metrics.openBoundaryRatio * 100).toFixed(1)}%${preflight.metrics.debrisComponentsRemoved ? `, debrisRemoved=${preflight.metrics.debrisComponentsRemoved}` : ""}`
+        : "";
+      const poorPreflight = (preflight.metrics.openBoundaryRatio ?? 0) > 0.08 ||
+        (preflight.metrics.debrisComponentsRemoved ?? 0) > 50 ||
+        (preflight.metrics.polygonCount ?? 0) < 500;
+      const fallbackNote = poorPreflight
+        ? " · [PREFLIGHT WARNING: thin-shell/open-mesh, heavy debris, or low-poly collapse detected. If this subject is foliage/trees/shrubs/rocks or comes from a small/occluded crop, switch it to kind=\"procedural_asset\" via scene_plan_patch and build it procedurally in Blender instead of repeatedly retrying noisy image-to-3D crops.]"
+        : "";
       output.content.push(
         {
           type: "text",
-          text: `Asset preflight for ${scopeNodeId} (Left: referenceCrop when available | Right: GLB front, side, back, 3/4 Workbench views) · dims=${JSON.stringify(preflight.metrics.dimensions)}, aspectXY=${preflight.metrics.aspectXY}, aspectXZ=${preflight.metrics.aspectXZ}, meshes=${preflight.metrics.meshCount}, polys=${preflight.metrics.polygonCount}`,
+          text: `Asset preflight for ${scopeNodeId} (Left: referenceCrop when available | Right: GLB front, side, back, 3/4 Workbench views) · dims=${JSON.stringify(preflight.metrics.dimensions)}, aspectXY=${preflight.metrics.aspectXY}, aspectXZ=${preflight.metrics.aspectXZ}, meshes=${preflight.metrics.meshCount}, polys=${preflight.metrics.polygonCount}${normText}${yawText}${fallbackNote}`,
         },
         { type: "image", mimeType: "image/png", data: preflight.png.toString("base64") },
       );
@@ -572,11 +605,57 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       if (!evidence) throw new Error("Reference-check evidence is unavailable for the selected checkpoint and view.");
       const refBytes = evidence.referenceFile ? await readFile(store.path(scene, evidence.referenceFile)).catch(() => undefined) : undefined;
       const renderSourceFile = evidence.texturedFile ?? evidence.file;
-      const overlay = referenceOverlay(await readFile(store.path(scene, renderSourceFile)), evidence.measurements, refBytes);
+      const renderBytes = await readFile(store.path(scene, renderSourceFile));
+      const overlay = referenceOverlay(renderBytes, evidence.measurements, refBytes);
       store.recordEvidenceInspection(scene, "alignment", reference);
+      const legendLines = evidence.measurements.map((m, idx) => {
+        const scoreStr = m.iou !== undefined
+          ? `IoU=${(m.iou * 100).toFixed(1)}% (tol<=${((1 - m.tolerance) * 100).toFixed(0)}%+)`
+          : m.maxError !== undefined
+            ? `err=${(m.maxError * 100).toFixed(1)}% (tol<=${(m.tolerance * 100).toFixed(0)}%)`
+            : m.reason ?? "unmeasurable";
+        const deltaStr = m.alignmentDelta
+          ? ` | ${m.alignmentDelta.repairHint}`
+          : "";
+        return `[${idx + 1}] ${m.id} (${m.nodeId}, ${m.status}, ${scoreStr})${deltaStr}`;
+      }).join("\n");
       output.content.push(
-        { type: "text", text: `Alignment for ${reference} (45% reference blended under 55% ${evidence.texturedFile ? "textured " : ""}render). Cyan marks the frozen target; amber (passed) or red (failed) marks the Blender mask measurement.` },
+        {
+          type: "text",
+          text: `Alignment for ${reference} (Image 1: 45% reference blended under 55% ${evidence.texturedFile ? "textured " : ""}render; cyan=target, amber/red=actual box & rendered contour, arrows=center drift, badges=[1..N]):\n${legendLines}`,
+        },
         { type: "image", mimeType: "image/png", data: overlay.toString("base64") },
+      );
+      if (refBytes) {
+        try {
+          const contourDiff = buildContourDiffPanel(renderBytes, refBytes, evidence.measurements);
+          output.content.push(
+            {
+              type: "text",
+              text: `Dual-color structural contour diff for ${reference} (Image 2: Cyan=reference edges, Magenta=render edges & Blender contours, White-Lime=aligned overlap, Yellow arrows=failed check drift) · ${contourDiff.metrics.summary}`,
+            },
+            { type: "image", mimeType: "image/png", data: contourDiff.png.toString("base64") },
+          );
+        } catch {
+          // Non-PNG reference fallback skips dual-color contour panel cleanly.
+        }
+      }
+      return output;
+    }
+    if (selection === "depth_diff") {
+      const reference = referenceName ?? REFERENCE_ASSETS[0];
+      const evidence = store.depthDiffEvidence(scene, reference);
+      if (!evidence) throw new Error("Depth comparison evidence is unavailable for the selected checkpoint and view.");
+      store.recordEvidenceInspection(scene, "depthDiff", reference);
+      const m = evidence.metrics;
+      const driftingNodes = m.nodeDiagnostics.filter((d) => d.status !== "aligned").slice(0, 6);
+      const driftingSkylineSegments = (m.skylineSegments ?? []).filter((s) => s.status !== "aligned");
+      output.content.push(
+        {
+          type: "text",
+          text: `Depth 1:1 comparison for ${reference} (Left: monocular reference depth [yellow=near, dark=far/sky] | Center: affine-aligned Blender Z-depth | Right: signed depth residual heatmap — Red=render TOO CLOSE / excess foreground, Cyan-Blue=render TOO FAR / missing mass, Gray hatched=excluded conflict mask, Cyan/Amber curves=reference/render skyline; Top-3 stratified hotspots D1-D3 outlined).\n${m.summary}\n${JSON.stringify({ reference, regime: m.regime, severity: m.severity, spearmanRho: m.spearmanRho, pearsonR: m.pearsonR, mae: m.mae, rmse: m.rmse, siLogRmse: m.siLogRmse, gradientCorrelation: m.gradientCorrelation, normalCosineSim: m.normalCosineSim, normalMetrics: m.normalMetrics, depthEdgeMetrics: m.depthEdgeMetrics, tJunctionViolations: m.tJunctionViolations, frameEdgeCrop: m.frameEdgeCrop?.filter((e) => e.status !== "aligned"), perspectiveDiagnosis: m.perspectiveDiagnosis, orderingViolations: m.orderingViolations, sensitivityHints: m.sensitivityHints, causalRouting: m.causalRouting, ignoredFraction: m.ignoredFraction, skylineComparable: m.skylineComparable, skylineMae: m.skylineMae, skylineBias: m.skylineBias, skylineSegments: driftingSkylineSegments, layerMetrics: m.layerMetrics, bands: m.bands, topDepthHotspots: m.topDepthHotspots, nodeDiagnostics: driftingNodes })}`,
+        },
+        { type: "image", mimeType: "image/png", data: evidence.png.toString("base64") },
       );
       return output;
     }
@@ -586,15 +665,58 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       if (!evidence) throw new Error("Local crop evidence is unavailable for the selected checkpoint and view.");
       const refBytes = evidence.referenceFile ? await readFile(store.path(scene, evidence.referenceFile)).catch(() => undefined) : undefined;
       const renderBytes = await readFile(store.path(scene, evidence.renderSourceFile));
-      const panel = buildLocalCropsPanel(refBytes, renderBytes, evidence.items, { offset: cropOffset ?? 0, limit: 8 });
+      const enrichedItems = await Promise.all(evidence.items.map(async (item) => {
+        const isolatedThumbBytes = item.isolatedThumbFile
+          ? await readFile(store.path(scene, item.isolatedThumbFile)).catch(() => undefined)
+          : undefined;
+        return { ...item, ...(isolatedThumbBytes ? { isolatedThumbBytes } : {}) };
+      }));
+      const hasIsolated = enrichedItems.some((item) => Boolean(item.isolatedThumbBytes?.length));
+      const isGeometryIsolated = store.workflowState(scene).phase === "geometry" && hasIsolated;
+      const panel = buildLocalCropsPanel(refBytes, renderBytes, enrichedItems, {
+        offset: cropOffset ?? 0,
+        limit: 8,
+        geometryIsolatedOnly: isGeometryIsolated,
+        includeMaskDiff: isGeometryIsolated,
+      });
       store.recordEvidenceInspection(scene, "localCrops", reference, panel.pageIndex);
-      const rowLines = panel.rows.map(
-        (r) => `Row ${r.rowIndex}: ${r.nodeId} (${r.label}) · crop=[${r.cropBox.join(", ")}] · status=${r.status}`,
-      ).join("\n");
+      const itemByNode = new Map(enrichedItems.map((it) => [it.nodeId, it]));
+      const rowLines = panel.rows.map((r) => {
+        const ms = itemByNode.get(r.nodeId)?.meshStats;
+        const scatterTag = ms?.isMergedScatterField
+          ? `, mergedScatterField(islands=${ms.componentCount ?? "?"}, avgFaces=${ms.avgComponentFaces ?? "?"})`
+          : "";
+        const covVal = r.thumbCoverageRatio ?? ms?.thumbCoverageRatio;
+        const thumbTag = covVal !== undefined
+          ? `, thumbCov=${Math.round(covVal * 100)}%${r.thumbBlank || covVal < 0.008 ? " [BLANK_THUMB]" : ""}`
+          : "";
+        const meshStr = ms
+          ? ` · mesh[protoFaces=${ms.prototypeFaceCount}, flatRatio=${Math.round(ms.flatShadedRatio * 100)}%, instances=${ms.instanceCount}${ms.isRepresentativeSingle ? ", isolatedSinglePrototype" : ""}${scatterTag}${thumbTag}]`
+          : thumbTag ? ` · thumb[${thumbTag.slice(2)}]` : "";
+        const maskStr = r.maskIoU !== undefined || r.refMaskCoverage !== undefined
+          ? ` · mask[IoU=${r.maskIoU ?? "?"}, cov=${Math.round((r.refMaskCoverage ?? 0) * 100)}%${r.maskBlank ? ", MISSING_IN_MASK" : ""}]`
+          : "";
+        if (isGeometryIsolated) {
+          return `Row ${r.rowIndex}: ${r.nodeId} (${r.label})${meshStr}${maskStr}`;
+        }
+        const edgeStr = r.poseEdgeF1 !== undefined && r.shapeEdgeF1 !== undefined
+          ? ` · poseEdgeF1=${r.poseEdgeF1}, shapeEdgeF1=${r.shapeEdgeF1}`
+          : "";
+        const shapeStr = r.shapeDecoupling
+          ? ` · shape[${r.shapeDecoupling.massDriftSummary}${r.shapeDecoupling.defectTags.length ? ` | tags=${r.shapeDecoupling.defectTags.join(",")}` : ""}${r.shapeDecoupling.solidityDelta !== undefined ? ` | solidityΔ=${r.shapeDecoupling.solidityDelta}` : ""}${r.shapeDecoupling.taperDelta !== undefined ? ` | taperΔ=${r.shapeDecoupling.taperDelta}` : ""}${r.shapeDecoupling.pcaEigenRatios ? ` | pca=${r.shapeDecoupling.pcaEigenRatios.join(":")}` : ""}]`
+          : "";
+        const hintStr = r.alignmentDelta ? ` · ${r.alignmentDelta.repairHint}` : "";
+        return `Row ${r.rowIndex}: ${r.nodeId} (${r.label}) · status=${r.status} · diagnosis=${r.diagnosis}${edgeStr}${shapeStr}${meshStr}${maskStr}${hintStr}`;
+      }).join("\n");
+      const colDesc = isGeometryIsolated
+        ? "Col 1: Reference crop + cyan segmentation mask | Col 2: Unoccluded isolated 3D single-prototype/tight-cluster close-up (BLANK red border if empty/sub-pixel) | Col 3: Segmentation mask alignment (Cyan=ref mask missing, Magenta=render outside ref, Green=overlap; MISS=0% coverage — fine global camera tuning belongs to composition)"
+        : hasIsolated
+          ? "Col 1: Reference crop + cyan target | Col 2: Render crop + amber/red actual box & contour | Col 3: Same-coord Cyan/Magenta contour diff [placement/scale] | Col 4: Tight-aligned Cyan/Magenta contour diff [pure geometry shape decoupled from pose] | Col 5: Unoccluded isolated 3D asset/single-prototype close-up"
+          : "Col 1: Reference crop + cyan target | Col 2: Render crop + amber/red actual box & contour | Col 3: Same-coord Cyan/Magenta contour diff [placement/scale] | Col 4: Tight-aligned Cyan/Magenta contour diff [pure geometry shape decoupled from pose]";
       output.content.push(
         {
           type: "text",
-          text: `Local 1:1 asset crops for ${reference} (page ${panel.pageIndex + 1}/${panel.pageCount}, totalItems=${panel.totalItems}, offset=${panel.offset} | Left: reference crop with cyan targetBox | Center: current render crop | Right: 45%/55% local blend with amber=passed / red=failed border):\n${rowLines}`,
+          text: `Local 1:1 asset crops for ${reference} (page ${panel.pageIndex + 1}/${panel.pageCount}, totalItems=${panel.totalItems}, offset=${panel.offset} | ${colDesc}):\n${rowLines}`,
         },
         { type: "image", mimeType: "image/png", data: panel.png.toString("base64") },
       );
@@ -648,8 +770,11 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       if (!match) throw new Error("Matched camera render is not ready for the current checkpoint.");
       const viewColor = (scene.inspection?.summary?.appearanceColorMetrics as { reference: string; summary: string }[] | undefined)
         ?.find((item) => item.reference === match.reference);
+      const viewDepth = (scene.inspection?.summary?.compositionDepthMetrics as { reference: string; summary: string }[] | undefined)
+        ?.find((item) => item.reference === match.reference);
+      const extraNotes = [viewColor?.summary, viewDepth?.summary].filter(Boolean).join(" | ");
       output.content.push(
-        { type: "text", text: viewColor ? `Matched camera render for ${match.reference} | ${viewColor.summary}` : `Matched camera render for ${match.reference}` },
+        { type: "text", text: extraNotes ? `Matched camera render for ${match.reference} | ${extraNotes}` : `Matched camera render for ${match.reference}` },
         { type: "image", mimeType: "image/png", data: (await readFile(store.path(scene, match.file))).toString("base64") },
       );
       return output;
@@ -670,8 +795,17 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
       const colorNote = colorMetrics.length
         ? `\nObjective color/tone comparison vs references:\n${colorMetrics.map((m) => `- ${m.summary}`).join("\n")}`
         : "";
+      const depthMetrics = (scene.inspection?.summary?.compositionDepthMetrics as { summary: string }[] | undefined) ?? [];
+      const depthNote = depthMetrics.length
+        ? `\nObjective 3D depth comparison vs references (inspect images=depth_diff for heatmap):\n${depthMetrics.map((m) => `- ${m.summary}`).join("\n")}`
+        : "";
+      const refMeas = (scene.inspection?.summary?.referenceMeasurements as ReferenceMeasurement[] | undefined) ?? [];
+      const failedDeltas = refMeas.filter((m) => m.status === "failed" && m.alignmentDelta).slice(0, 5);
+      const deltaNote = failedDeltas.length
+        ? `\nFailed reference check 2D->3D deltas (inspect images=alignment for contour ghosting):\n${failedDeltas.map((m) => `- ${m.id} (${m.nodeId}): ${m.alignmentDelta!.repairHint}`).join("\n")}`
+        : "";
       output.content.push(
-      { type: "text", text: `${state.phase ?? "planning"} / ${state.status}: ${state.presentation.mode} ${state.presentation.purpose}, ${state.presentation.source} iteration ${state.presentation.iteration}; composition approved=${state.compositionApproved}.${colorNote}` },
+      { type: "text", text: `${state.phase ?? "planning"} / ${state.status}: ${state.presentation.mode} ${state.presentation.purpose}, ${state.presentation.source} iteration ${state.presentation.iteration}; composition approved=${state.compositionApproved}.${colorNote}${depthNote}${deltaNote}` },
       { type: "image", mimeType: "image/png", data: bytes.toString("base64") },
       );
     }
@@ -679,7 +813,7 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   }));
   server.registerTool("scene_review", {
     title: "Review scene evidence",
-    description: "Review the latest Blender render against the current-stage checklist and visible reference evidence. Final reviews cover all global criteria. Set matches for each reference using the current phase's visible requirements. Failed criteria need a reason, correction and rerender acceptance check. Reference check measurements and textured 45% alignment overlays run right from geometry (gating coarse primary silhouette/box contours in geometry and full tolerances across all views in composition and final). In composition and final, also submit box alignment. An unmet staged review returns workflowState.pendingDecision with issues and the next phase. Present both options and wait for the user.",
+    description: "Review the latest Blender render against the current-stage checklist and visible reference evidence. Final reviews cover all global criteria. Set matches for each reference using the current phase's visible requirements. Failed criteria need a reason, correction and rerender acceptance check. Reference check measurements and textured 45% alignment overlays run right from geometry (gating coarse primary silhouette/box contours in geometry and full tolerances across all views in composition and final). In composition, automatic 3D depth comparison (compositionDepthMetrics + images=depth_diff) also evaluates relative depth ordering, skyline profile, and per-node depth placement, blocking premature acceptance on severe depth mismatch so the agent auto-repairs within budget. In composition and final, also submit box alignment. An unmet staged review returns workflowState.pendingDecision with issues and the next phase. Present both options and wait for the user.",
     inputSchema: {
       ...idSchema, iteration: z.number().int().min(1),
       inspectionId: z.string().min(1),
@@ -692,7 +826,8 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
         matches: z.boolean().optional().describe("Required for reconstruction and explicitly required views. World mode treats other verdicts as diagnostics. Record an observation for every supplied view."),
       }).array().max(6).optional(),
       criteria: z.array(z.object({ id: z.string(), passed: z.boolean(), evidence: z.string().min(1).max(2000) })).min(1).max(30),
-      referenceAlignment: jsonOr(z.array(z.object({ id: z.string(), renderBox: imageBox, evidence: z.string().min(1).max(2000) })).min(2).max(8)).optional(),
+      referenceAlignment: jsonOr(z.array(z.object({ id: z.string(), renderBox: imageBox, evidence: z.string().min(1).max(2000) })).min(2).max(8)).optional()
+        .describe("One normalized [x0, y0, x1, y1] renderBox per frozen primary-view referenceAnchor. In a failing review where an anchor is completely occluded or off-screen, use [0, 0, 0, 0] and state the occlusion/visibility reason in evidence."),
       visualScore: z.number().min(0).max(100),
       appearanceFindings: jsonOr(z.array(appearanceFinding).min(1).max(4)).optional()
         .describe("For each passing planned appearance target, cite inspected evidence from this iteration and judge both regions."),
@@ -711,10 +846,10 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
   }));
   server.registerTool("scene_revise", {
     title: "Authorize a finite scoped or cross-stage revision",
-    description: "Reopen an earlier or current stage (geometry, composition, materials_base, lighting_base, appearance, or final) with an explicit 1-8 round grant. Supports cross-stage backpropagation from materials_base/lighting_base/appearance/final within maxBackpropHops while preserving returnPhase, baseline metrics regression guards, and unrelated materials/lights/objects. Pass allowCameraEdit=true only with targetPhase=composition when camera framing/lens needs correction. Supply exact state from scene_get images=none and a unique requestId.",
+    description: "Reopen an earlier or current stage (layout, geometry, composition, materials_base, lighting_base, appearance, or final) with an explicit 1-8 round grant. Supports cross-stage backpropagation from materials_base/lighting_base/appearance/final within maxBackpropHops while preserving returnPhase, baseline metrics regression guards, and unrelated materials/lights/objects. Pass allowCameraEdit=true with targetPhase=layout, geometry or composition when camera framing/lens needs correction. Supply exact state from scene_get images=none and a unique requestId.",
     inputSchema: {
       ...idSchema,
-      targetPhase: z.enum(["geometry", "composition", "materials_base", "lighting_base", "appearance", "final"]),
+      targetPhase: z.enum(["layout", "geometry", "composition", "materials_base", "lighting_base", "appearance", "final"]),
       additionalBudget: z.number().int().min(1).max(8),
       feedback: z.string().min(1).max(4000),
       scopeNodeIds: z.array(z.string().min(1).max(100)).max(100).default([]),
@@ -729,7 +864,7 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
     title: "Record the user's stage review decision",
     description: "Use only after the user chooses. For pendingDecision, supply its reviewId. With approved=true and acceptGaps=true, carry the shown checkpoint and its listed gaps into the named next phase. For a pending geometry revision, reviewedCheckpoint can explicitly select the latest inspected .blend archive inside the scene run directory, bound by SHA-256; the host must verify it is the file the user reviewed. This preserves failed verdicts and spends no edit rounds. In final, this authorizes best-effort delivery. With approved=false, continue the current phase. Supply additionalBudget when the user grants more rounds after exhaustion. For a scoped structural revision, use scene_revise. Passing composition still requires explicit approval.",
     inputSchema: { ...idSchema, approved: z.boolean(), feedback: z.string().max(4000).optional(),
-      returnTo: z.enum(["geometry", "composition"]).optional(), reviewId: z.string().min(1).optional(),
+      returnTo: z.enum(["layout", "geometry", "composition"]).optional(), reviewId: z.string().min(1).optional(),
       acceptGaps: z.boolean().optional(), additionalBudget: z.number().int().min(1).max(8).optional(),
       reviewedCheckpoint: z.object({ localPath: z.string().min(1),
         sha256: z.string().regex(/^[a-f0-9]{64}$/) }).optional(),
@@ -854,7 +989,7 @@ export function createMcpServer(store: SceneStore, origin: string, browserPrevie
 ${referenceInstructions}
 Read workflowState in every response: phase is the production stage, status is the operation state, and presentation fixes mode, purpose, source and iteration. Geometry/composition produce gray work images. Before these pass review, scene_preview can generate current-iteration five-view evidence and a gray GLB without changing state or approval; label it as a work draft, not confirmation or final delivery. Never substitute old views for a current revision.
 Use scene_create with every supplied image in references (up to 6). The first is the primary camera/composition; auxiliary images can guide depth, occlusion and placement for the same target scene. Keep original attachment order and pass attachmentNumber for each image when known. Image 1 stays primary and supplies the default composition. For a new multi-reference scene build one named Blender camera per reference using scene_get.referenceCameras. A fifth-image overhead request constrains the fifth camera. Place all cameras in one coherent world. Use reference geometry to fit a camera where the requested view calls for it. Preserve original attachment numbers for existing scenes. When reviewing, retrieve each matched camera image once with scene_get images=camera and referenceName. Record shared-landmark evidence and inconsistencies per reference. When using frame anchors, measure them from image 1. Keep camera distance and subject scale in the frame as separate targets. Poll scene_get with images=none, then inspect every reference once with scene_get images=references; use referenceName to revisit a specific view only when needed. For an existing delivered scene, scene_continue can append auxiliary references. Discover 3D API Providers in connected tools and available Skills, including CLI APIs, for every standalone object; follow the scene Skill's asset workflow and obtain authorization before paid generation. Blender fallback requires evidence from both inventories in discovery.tools and discovery.skills; missing access or pending prerequisites is not provider absence.
-Read the bundled Blender production guidance in the scene Skill. Choose referenceMode=world for new construction, including when references guide the result. Use reconstruction when the user requests a faithful reconstruction. In world mode derive layoutCriterionIds from observed or requested spatial relationships. Review the shared layout from above and at ground level. Keep inferred off-camera design adjustable. For an explicit camera match, set requiredReferenceViews with checks for that camera. Freeze 1-12 observable criteria and 1-8 bounded steps with scene_plan, including spatial relationships established by auxiliary views. Every plan needs a Scene Graph and asset requirements. For new multi-object plans, include independent relations with stable IDs, participant roles and criterionIds (or [] when none apply). Read the scene Skill spatial relations reference for world-axis measurements and visual checks; keep object hierarchy in parentId. For full reconstruction, use ordered workflow stages: geometry, composition, materials_base, lighting_base, appearance, final. Composition approval is mandatory and cannot be disabled. materials_base establishes basic PBR and semantic part regions under unchanged lighting. lighting_base establishes scene-wide illumination and emissive surfaces. appearance refines materials and lighting together within one finite budget. Use lighting to select material parameters and refinement priorities; determine semantic masks from geometry, UVs and part identity rather than lit color. Mark observable scene-wide checks scope=global; scene_get.expectedCriterionIds includes them throughout base lighting and refinement. Inspect images=material_diagnostic and images=render before each appearance review. A previously passing global criterion cannot regress into a promoted checkpoint even if local failures decrease. Classify every non-group node in assets. Perform scene_plan_review against all references before generation or editing. Then resolve independent object assets concurrently under the scene Skill's asset workflow, respecting Provider dependencies, concurrency limits, required choices and authorization. Providers requiring one asset per session or immediate waiting need isolated user-authorized asset workers; otherwise use their supported serial workflow. Only the coordinator records pending verified task IDs and completed local GLBs with scene_asset_strategy. Resolve every standalone object through Provider discovery and generation, or record that no applicable Provider exists, before serial Blender assembly. The first edit must build every major subject, camera, ground, and diagnostic lighting. For reconstruction, plan 2-8 normalized image-space boxes in the primary view and measure them during composition and final review. Check auxiliary-view depth and occlusion using object transforms and the orbitable scene.
+Read the bundled Blender production guidance in the scene Skill. Choose referenceMode=world for new construction, including when references guide the result. Use reconstruction when the user requests a faithful reconstruction. In world mode derive layoutCriterionIds from observed or requested spatial relationships. Review the shared layout from above and at ground level. Keep inferred off-camera design adjustable. For an explicit camera match, set requiredReferenceViews with checks for that camera. Freeze 1-12 observable criteria and 1-8 bounded steps with scene_plan, including spatial relationships established by auxiliary views. Every plan needs a Scene Graph and asset requirements. For new multi-object plans, include independent relations with stable IDs, participant roles and criterionIds (or [] when none apply). Read the scene Skill spatial relations reference for world-axis measurements and visual checks; keep object hierarchy in parentId. For full reconstruction, use ordered workflow stages: layout, geometry, composition, materials_base, lighting_base, appearance, final. Layout builds a fast coarse 3D proxy blockout (rough terrain, massing boxes, and paired cameras, optionally calibrated with scene_optimize) to freeze authoritative world dimensions, ground elevation, and camera-facing angles in scene.layoutAnchors before provider GLB generation or detailed modeling. Geometry then resolves required 3D Provider assets and builds/refines high-fidelity individual models using scene_utils.get_layout_anchor(node_id) and local_crops. Composition freezes discrete meshes to solve final terrain, placement, occlusion, and multi-view cameras/depth; composition approval is mandatory and cannot be disabled. materials_base establishes basic PBR and semantic part regions under unchanged lighting. lighting_base establishes scene-wide illumination and emissive surfaces. appearance refines materials and lighting together within one finite budget. Use lighting to select material parameters and refinement priorities; determine semantic masks from geometry, UVs and part identity rather than lit color. Mark observable scene-wide checks scope=global; scene_get.expectedCriterionIds includes them throughout base lighting and refinement. Inspect images=material_diagnostic and images=render before each appearance review. A previously passing global criterion cannot regress into a promoted checkpoint even if local failures decrease. Classify every non-group node in assets. Perform scene_plan_review against all references before generation or editing. Then resolve independent object assets concurrently under the scene Skill's asset workflow, respecting Provider dependencies, concurrency limits, required choices and authorization. Providers requiring one asset per session or immediate waiting need isolated user-authorized asset workers; otherwise use their supported serial workflow. Only the coordinator records pending verified task IDs and completed local GLBs with scene_asset_strategy. Resolve every standalone object through Provider discovery and generation, or record that no applicable Provider exists, before serial Blender assembly. The first edit must build every major subject, camera, ground, and diagnostic lighting. For reconstruction, plan 2-8 normalized image-space boxes in the primary view and measure them during composition and final review. Check auxiliary-view depth and occlusion using object transforms and the orbitable scene.
 Use scene_edit with code for a structural Leap or tweaks for numeric changes to existing parameters. In materials or lighting, use scene_appearance_search if distinct corrections merit a comparison. Inspect scene_get images=appearance, compare each valid candidate with the baseline and pick one using selection; keep the baseline if no candidate improves it. Review the selected full render as a regular edit. After each edit inspect inspection.summary.relationChecks and visually verify active relations. Include relationReviews for every relation bound to a current-stage criterion; final covers all relations. Failed or unmeasurable numeric checks cannot pass, and failed relations require corrections and failed linked criteria. Recheck affectedRelations during scoped revisions without expanding the authorized edit scope. Set scene_node_id on directly mapped Blender objects. Update graph mappings and statuses through scene_graph. Set an active camera, lighting, materials, and render settings.
 In every phase, record what each reference contributes. Give an explicit referenceEvidence.matches verdict for required views using the current phase’s visible requirements. In world mode, judge layout from the gray model, top and ground-level views, and relevant runtime relations. Record critical differences against required world features as failed layout criteria. For reconstruction with identifiable points or silhouette edges, follow the scene Skill's reference checks workflow. Freeze referenceChecks per paired view before editing and map point landmarks to Blender Empties. During composition and final, read inspection.summary.referenceMeasurements. Use images=alignment for a discrepant view when the overlay helps identify the repair. Give the measured deviation and affected Blender object, then recheck the same view after editing.
 Poll scene_get with images=none until done; inspect the new render once with scene_get images=render and every current-stage criterion before submitting scene_review. Bind the runtime inspection.id as inspectionId. Submit referenceEvidence for every input view and sceneEvidence for each staged criterion. Use a separate read-only verification pass with at most three ranked repairs. A procedural proxy is not automatically high fidelity.

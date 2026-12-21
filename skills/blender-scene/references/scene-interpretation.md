@@ -56,9 +56,9 @@ Classify differences by object and attribute:
 | --- | --- |
 | Perspective, occlusion, resolution or illumination explains it | Merge compatible evidence. Absence from a view is not proof of nonexistence. |
 | Time, pose or operating state differs | Describe the alternatives and use the authorized target state; ask only if a consequential state remains undecided. |
-| The same object's structure cannot satisfy both views | Select the coherent structure required by the user. In reconstruction, use the clearly visible primary-view structure unless the user directs otherwise. Record the incompatible feature as excluded. |
+| The same object's structure cannot satisfy both views | Select the coherent structure required by the user. In reconstruction, **default directly to the clearly visible primary-view (Image 1) structure** unless the user directs otherwise, record the auxiliary conflicting patch in `scene_plan.excludedRegions`, note the choice briefly, and proceed without pausing for pre-modeling confirmation. |
 | The primary view hides a part | Supplement from auxiliary evidence only when support, connection, proportions and occlusion remain compatible with the primary structure. |
-| The primary feature is ambiguous and auxiliary evidence would change it | Mark the interpretation unresolved, propose a concrete choice and obtain confirmation before committing that structural choice. |
+| The primary feature itself is unreadable or genuinely ambiguous | Only when Image 1 cannot determine the structure and multiple incompatible worlds are equally plausible, propose a concrete choice and ask before committing. Do **not** pause when Image 1 already shows a clear subject and only an auxiliary AI view drifts. |
 
 Record each consequential conflict beside the relevant images or crops:
 object/attribute, observations and locations in each view, classification,
@@ -78,9 +78,7 @@ coordinates for a feature absent from that image. Keep original image numbering,
 camera roles and reference files.
 
 Review against the selected target. Explain excluded reference differences in
-evidence to distinguish them from defects against the selected world or required camera. The service has no structured conflict-exclusion
-field. `primary_anchored` only scales auxiliary tolerances, and holon extraction
-does not reconcile incompatible versions. If mandatory per-view measurements or
+evidence to distinguish them from defects against the selected world or required camera. Record auxiliary view conflict regions in `scene_plan.excludedRegions` so `depth_diff` masks them instead of injecting false mismatch hotspots, and set `referenceConsistency: "primary_anchored"` when auxiliary concept views have perspective drift. If mandatory per-view measurements or
 an existing frozen check still require the excluded structure, report the
 specific incompatible target and correct the plan through its authorized
 workflow before construction. Do not raise tolerances, omit required evidence,

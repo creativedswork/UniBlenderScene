@@ -53,17 +53,41 @@ resolution or inspect local crops. A bright diagnostic alone does not establish
 reference likeness.
 
 During `materials_base`, `lighting_base`, `appearance` and `final`, inspect
-`referenceColorPriors` returned by `scene_get images=none` (whole/sky/mid/fg
-`p5/p50/p95`, warmth, contrast and target-vs-protected `deltaL`) before making
+`referenceColorPriors` and `summary.appearanceHealth` (or `scopedSummary.appearanceHealth`
+via `scene_get images=none objectOffset=0` when live inspection is needed) before making
 the first material or lighting edit so initial values start close to the
 reference instead of blind guessing. During `appearance` and `final`, auxiliary
 paired cameras render at higher resolution (`960px` / up to `16–32` samples) and
 the service computes objective multi-dimensional residual metrics
 (`appearanceColorMetrics`): CIELAB `deltaE` across a 4×3 grid and
 top/mid/bottom bands, display luma percentiles (`p5/p50/p90/p95/p99`),
-dynamic-range `contrastRatio`, highlight coverage (`deltaHighlightFrac`),
-saturation delta, 8×6 patch luminance SSIM (`patchSsimMean`), and local
-detail-gradient ratio (`highFreqRatio`). Inspect `images=global_diff` (1:1
+dynamic-range `contrastRatio`, local tonal dispersion (`lumaStdRatio`),
+highlight coverage (`deltaHighlightFrac`), saturation delta, 8×6 patch luminance
+SSIM (`patchSsimMean`), and local detail-gradient ratio (`highFreqRatio`).
+
+### Appearance health, key-light direction & universal PBR detail
+
+- **Inspect real `.blend` state first**: Read `appearanceHealth` (`lights.active` vs
+  `zeroEnergyCount`, `world`, `compositor.keyNodes`, `cycles`, and per-material
+  `nodeCount`, `mixShaderCount`, `emissionStrength`, `roughnessLinked`, `normalLinked`)
+  instead of guessing nonexistent `GLARE`/`SUNBEAMS`/`VOLUME_SCATTER` nodes or stacking
+  more patches onto already-stacked (`>=35` nodes / `>=2` `MixShader`) or over-emissive
+  (`>=0.15`) materials. Strip and rebuild dirty shader chains cleanly.
+- **Match directional light azimuth & key-to-fill contrast**: Infer key-light azimuth and
+  elevation directly from lit-vs-shadow splits and cast-shadow direction on curved/vertical
+  forms in the reference. Avoid pure backlight (`dotCameraForward > 0`) when camera-facing
+  surfaces show lit modeling; distinguish **grazing side-front light**
+  (`dotCameraForward ≈ -0.08 to -0.25`, bright sunlit rim + darker sculpted grazing front +
+  long lateral cast shadows) from **frontal 3/4 light** (`-0.35 to -0.55`). Balance world
+  ambient fill strength against direct key energy to match reference `contrastRatio`,
+  `lumaStdRatio`, and `dP5`, and keep `cycles.diffuse_bounces >= 3` with
+  `sample_clamp_indirect >= 6.0` (or `0`) for natural multi-bounce GI.
+- **Universal PBR micro-detail**: Give major opaque materials multi-scale albedo variation,
+  spatially linked `Roughness` (avoiding `flat_roughness`), and physically scaled
+  `Bump`/`Normal` micro-relief (avoiding `no_normal_relief`) calibrated to real-world
+  meters so both Cycles renders and real-time tiled 3-channel PBR previews read crisply.
+
+Inspect `images=global_diff` (1:1
 side-by-side reference, render, and multi-channel residual heatmap with Top-3
 hotspots) during `lighting_base`, `appearance`, and `final` and report
 open-ended `perceptualGaps` with `rootLayer` (`plan_asset`, `macro_geometry`,

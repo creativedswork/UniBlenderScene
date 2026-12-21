@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { connect } from "node:net";
 import type { HolonSpec } from "./workflow-guards.js";
 import { isAppearanceStage } from "./appearance-workflow.js";
@@ -162,6 +163,245 @@ _summary_ordered = sorted(enumerate(_summary_candidates), key=lambda pair: (_sum
 _summary_ordered_objs = [pair[1] for pair in _summary_ordered]
 _summary_page = _summary_ordered_objs[_summary_offset:_summary_offset + 300]
 
+def _summary_appearance_health():
+    import math as _ah_math
+    sc = bpy.context.scene
+    cam_fwd = None
+    if sc.camera is not None:
+        cam_fwd = (sc.camera.matrix_world.to_quaternion() @ _SummaryVector((0.0, 0.0, -1.0))).normalized()
+    active_lights = []
+    zero_light_count = 0
+    zero_light_types = {}
+    backlight_suns = []
+    for o in sc.objects:
+        if o.type != 'LIGHT' or o.data is None:
+            continue
+        ld = o.data
+        energy = float(getattr(ld, 'energy', 0.0) or 0.0)
+        if o.hide_render or energy <= 1e-6:
+            zero_light_count += 1
+            lt = str(getattr(ld, 'type', 'UNKNOWN'))
+            zero_light_types[lt] = zero_light_types.get(lt, 0) + 1
+        else:
+            item = {
+                "name": o.name,
+                "type": str(getattr(ld, 'type', 'UNKNOWN')),
+                "energy": round(energy, 3),
+                "color": [round(float(c), 3) for c in ld.color],
+                "sceneNodeId": _summary_resolve_node_id(o),
+            }
+            if hasattr(ld, 'angle') and ld.type == 'SUN':
+                item["angleDeg"] = round(_ah_math.degrees(float(ld.angle)), 2)
+                to_sun = (o.matrix_world.to_quaternion() @ _SummaryVector((0.0, 0.0, 1.0))).normalized()
+                item["toLight"] = [round(float(to_sun.x), 3), round(float(to_sun.y), 3), round(float(to_sun.z), 3)]
+                item["elevationDeg"] = round(_ah_math.degrees(_ah_math.asin(max(-1.0, min(1.0, float(to_sun.z))))), 1)
+                if cam_fwd is not None:
+                    dot_cam = float(to_sun.dot(cam_fwd))
+                    item["dotCameraForward"] = round(dot_cam, 3)
+                    if energy >= 3.0 and dot_cam > 0.02:
+                        backlight_suns.append(f"{o.name}(dot={round(dot_cam, 2)},energy={round(energy, 1)})")
+            if hasattr(ld, 'spot_size') and ld.type == 'SPOT':
+                item["spotSizeDeg"] = round(_ah_math.degrees(float(ld.spot_size)), 1)
+            active_lights.append(item)
+    active_lights.sort(key=lambda x: -x["energy"])
+    active_lights_capped = active_lights[:24]
+
+    world_info = {"name": None, "hasVolume": False, "hasPackedEnvironmentImage": False, "nodes": []}
+    w = sc.world
+    if w is not None:
+        world_info["name"] = w.name
+        wnt = getattr(w, 'node_tree', None)
+        if wnt is not None:
+            for wn in wnt.nodes:
+                wt = str(wn.type)
+                if wt in {'VOLUME_SCATTER', 'PRINCIPLED_VOLUME', 'VOLUME_ABSORPTION'}:
+                    world_info["hasVolume"] = True
+                    dens = wn.inputs.get('Density')
+                    world_info["nodes"].append({
+                        "name": wn.name, "type": wt, "label": wn.label or None,
+                        "density": round(float(dens.default_value), 5) if dens and not dens.is_linked else "linked",
+                    })
+                elif wt == 'TEX_ENVIRONMENT':
+                    img = getattr(wn, 'image', None)
+                    packed = bool(img and getattr(img, 'packed_file', None) is not None)
+                    if packed:
+                        world_info["hasPackedEnvironmentImage"] = True
+                    world_info["nodes"].append({
+                        "name": wn.name, "type": wt, "label": wn.label or None,
+                        "imageName": img.name if img else None,
+                        "imageSize": list(img.size) if img else None,
+                        "packed": packed,
+                    })
+                elif wt == 'TEX_SKY':
+                    world_info["nodes"].append({
+                        "name": wn.name, "type": wt, "label": wn.label or None,
+                        "skyType": getattr(wn, 'sky_type', None),
+                    })
+                elif wt == 'BACKGROUND':
+                    st = wn.inputs.get('Strength')
+                    world_info["nodes"].append({
+                        "name": wn.name, "type": wt, "label": wn.label or None,
+                        "strength": round(float(st.default_value), 3) if st and not st.is_linked else "linked",
+                    })
+
+    comp_tree = getattr(sc, 'compositing_node_group', None)
+    if comp_tree is None and getattr(sc, 'use_nodes', False):
+        comp_tree = getattr(sc, 'node_tree', None)
+    comp_info = {"enabled": False, "name": None, "totalNodes": 0, "hasGlare": False, "hasSunbeams": False, "keyNodes": []}
+    if comp_tree is not None and len(comp_tree.nodes) > 0:
+        comp_info["enabled"] = True
+        comp_info["name"] = getattr(comp_tree, 'name', None)
+        comp_info["totalNodes"] = len(comp_tree.nodes)
+        for cn in comp_tree.nodes:
+            ct = str(cn.type)
+            if ct == 'GLARE':
+                comp_info["hasGlare"] = True
+            if ct == 'SUNBEAMS':
+                comp_info["hasSunbeams"] = True
+            if ct in {'MIX', 'MIX_RGB', 'HUE_SAT', 'COLORBALANCE', 'GLARE', 'SUNBEAMS', 'VALTORGB', 'EXPOSURE', 'BRIGHTCONTRAST', 'CURVE_RGB', 'FILTER', 'BLUR'}:
+                comp_info["keyNodes"].append({
+                    "name": cn.name,
+                    "type": ct,
+                    "label": cn.label or None,
+                    "blendType": getattr(cn, 'blend_type', None) if ct in {'MIX', 'MIX_RGB'} else None,
+                })
+        comp_info["keyNodes"] = comp_info["keyNodes"][:32]
+
+    mat_to_nodes = {}
+    for o in sc.objects:
+        if o.hide_render:
+            continue
+        nid = _summary_resolve_node_id(o)
+        if o.type == 'MESH':
+            for sl in o.material_slots:
+                if sl.material is not None:
+                    mat_to_nodes.setdefault(sl.material.name, set())
+                    if nid:
+                        mat_to_nodes[sl.material.name].add(nid)
+        elif o.type == 'EMPTY' and o.instance_type == 'COLLECTION' and o.instance_collection is not None:
+            for proto in o.instance_collection.all_objects:
+                if proto.type == 'MESH' and not proto.hide_render:
+                    pnid = nid or _summary_resolve_node_id(proto)
+                    for sl in proto.material_slots:
+                        if sl.material is not None:
+                            mat_to_nodes.setdefault(sl.material.name, set())
+                            if pnid:
+                                mat_to_nodes[sl.material.name].add(pnid)
+
+    materials_info = []
+    stacked_mat_names = []
+    high_emit_names = []
+    flat_roughness_names = []
+    no_normal_names = []
+    _proc_node_types = {'TEX_NOISE', 'TEX_BRICK', 'TEX_VORONOI', 'TEX_WAVE', 'TEX_MUSGRAVE', 'TEX_CHECKER', 'TEX_IMAGE'}
+    for mname, nids in mat_to_nodes.items():
+        mat = bpy.data.materials.get(mname)
+        if mat is None:
+            continue
+        mnt = getattr(mat, 'node_tree', None)
+        node_count = len(mnt.nodes) if mnt else 0
+        principled_count = 0
+        mix_shader_count = 0
+        translucent_count = 0
+        max_emit = 0.0
+        rough_linked = False
+        norm_linked = False
+        proc_scale_count = 0
+        img_names = []
+        if mnt:
+            for mn in mnt.nodes:
+                mt = str(mn.type)
+                if mt in _proc_node_types:
+                    proc_scale_count += 1
+                if mt == 'BSDF_PRINCIPLED':
+                    principled_count += 1
+                    es = mn.inputs.get('Emission Strength')
+                    if es is not None and not es.is_linked:
+                        max_emit = max(max_emit, float(es.default_value))
+                    ri = mn.inputs.get('Roughness')
+                    if ri is not None and ri.is_linked:
+                        rough_linked = True
+                    ni = mn.inputs.get('Normal')
+                    if ni is not None and ni.is_linked:
+                        norm_linked = True
+                elif mt == 'MIX_SHADER':
+                    mix_shader_count += 1
+                elif mt == 'BSDF_TRANSLUCENT':
+                    translucent_count += 1
+                elif mt == 'TEX_IMAGE' and getattr(mn, 'image', None) is not None:
+                    img_names.append(mn.image.name)
+        flags = []
+        if node_count >= 35:
+            flags.append("stacked_nodes")
+        if mix_shader_count >= 2:
+            flags.append("stacked_mix_shaders")
+        if max_emit >= 0.15:
+            flags.append("high_emission")
+        if principled_count > 0 and max_emit < 0.15 and not rough_linked:
+            flags.append("flat_roughness")
+            if node_count >= 4:
+                flat_roughness_names.append(mname)
+        if principled_count > 0 and max_emit < 0.15 and not norm_linked:
+            flags.append("no_normal_relief")
+            if node_count >= 4:
+                no_normal_names.append(mname)
+        if "stacked_nodes" in flags or "stacked_mix_shaders" in flags:
+            stacked_mat_names.append(mname)
+        if "high_emission" in flags:
+            high_emit_names.append(f"{mname}({round(max_emit, 2)})")
+        materials_info.append({
+            "name": mname,
+            "sceneNodeIds": sorted(nids),
+            "nodeCount": node_count,
+            "mixShaderCount": mix_shader_count,
+            "translucentCount": translucent_count,
+            "emissionStrength": round(max_emit, 3),
+            "roughnessLinked": rough_linked,
+            "normalLinked": norm_linked,
+            "proceduralScaleCount": proc_scale_count,
+            "images": img_names[:4],
+            "flags": flags,
+        })
+    materials_info.sort(key=lambda x: (-x["nodeCount"], -x["mixShaderCount"], x["name"]))
+    materials_info = materials_info[:48]
+
+    warnings = []
+    if world_info["hasPackedEnvironmentImage"]:
+        img_names = [n["imageName"] for n in world_info["nodes"] if n.get("type") == "TEX_ENVIRONMENT" and n.get("packed")]
+        warnings.append(f"World uses packed 360 environment image {img_names}; sky streaks/beams baked into the image cannot be removed by GLARE/VOLUME tweaks—edit/regenerate the environment image or switch to procedural sky.")
+    if comp_info["enabled"]:
+        add_mixes = [n.get("label") or n.get("name") for n in comp_info["keyNodes"] if n.get("blendType") == "ADD"]
+        if add_mixes and not comp_info["hasGlare"] and not comp_info["hasSunbeams"]:
+            warnings.append(f"Compositor '{comp_info['name']}' ({comp_info['totalNodes']} nodes) uses custom ADD overlays {add_mixes} and has NO GLARE/SUNBEAMS nodes.")
+    if stacked_mat_names:
+        warnings.append(f"{len(stacked_mat_names)} materials have >=35 nodes or >=2 chained MixShaders (e.g. {stacked_mat_names[:5]}); strip/rebuild cleanly instead of stacking another MixRGB/MixShader patch.")
+    if high_emit_names:
+        warnings.append(f"{len(high_emit_names)} materials have Emission Strength >=0.15 (e.g. {high_emit_names[:5]}); verify this is intentional and not flattening natural lighting/shadows.")
+    if flat_roughness_names:
+        warnings.append(f"{len(flat_roughness_names)} procedural materials have unlinked constant Roughness (e.g. {flat_roughness_names[:5]}); link spatially varied Roughness (e.g. MapRange from multi-scale Noise/Brick/Image) so specular highlights break up naturally instead of looking flat/plastic.")
+    if no_normal_names:
+        warnings.append(f"{len(no_normal_names)} opaque materials lack Normal/Bump micro-relief (e.g. {no_normal_names[:5]}); add physically scaled Bump/Normal detail so surfaces read crisply up close.")
+    if backlight_suns:
+        warnings.append(f"Primary SUN light(s) {backlight_suns} have dotCameraForward > 0 (pure backlight from behind front-facing facades); front walls stay in full self-shadow and can look overcast/flat unless angled to grazing side-front (dotCameraForward around -0.08 to -0.25) or 3/4 side-front (-0.25 to -0.55) matching reference cast-shadow direction.")
+    cyc = getattr(sc, 'cycles', None)
+    diff_bounces = int(getattr(cyc, 'diffuse_bounces', 4)) if cyc else 4
+    clamp_ind = float(getattr(cyc, 'sample_clamp_indirect', 0.0)) if cyc else 0.0
+    if diff_bounces <= 1 or (0.0 < clamp_ind < 2.0):
+        warnings.append(f"Cycles indirect lighting is heavily restricted (diffuse_bounces={diff_bounces}, sample_clamp_indirect={round(clamp_ind, 2)}); this kills warm sunlit ground bounce and makes shadowed facades look cold/overcast—raise diffuse_bounces to 3-4 and sample_clamp_indirect to >=6.0 (or 0).")
+    return {
+        "lights": {
+            "activeCount": len(active_lights),
+            "active": active_lights_capped,
+            "zeroEnergyCount": zero_light_count,
+            "zeroEnergyByType": zero_light_types,
+        },
+        "cycles": {"diffuseBounces": diff_bounces, "sampleClampIndirect": round(clamp_ind, 3)},
+        "world": world_info,
+        "compositor": comp_info,
+        "materials": materials_info,
+        "warnings": warnings,
+    }
+
 result = {
     "blenderVersion": bpy.app.version_string,
     "objectCount": len(bpy.context.scene.objects),
@@ -184,7 +424,8 @@ result = {
     "lights": [{"name": o.name, "type": o.data.type, "energy": o.data.energy, "color": list(o.data.color)} for o in bpy.context.scene.objects if o.type == 'LIGHT'],
     "exposure": bpy.context.scene.view_settings.exposure,
     "viewTransform": bpy.context.scene.view_settings.view_transform,
-    "resolution": [bpy.context.scene.render.resolution_x, bpy.context.scene.render.resolution_y]
+    "resolution": [bpy.context.scene.render.resolution_x, bpy.context.scene.render.resolution_y],
+    "appearanceHealth": _summary_appearance_health()
 }`;
 }
 
@@ -545,7 +786,7 @@ for _factor in _scene_frozen:
 // names and baseline tags/ancestors. Post-edit tags cannot expand that set.
 function boundedRevisionGuardCode(scope: RevisionScope): [string, string] {
   return [`
-_scene_revision_scope = ${JSON.stringify(scope)}
+_scene_revision_scope = _scene_json.loads(${JSON.stringify(JSON.stringify(scope))})
 def _scene_pointer(value):
     return value.as_pointer() if value is not None else None
 _scene_data_cache = {}
@@ -1017,8 +1258,17 @@ _tex_orig_frame = (_tex_render.resolution_x, _tex_render.resolution_y,
                    _tex_render.resolution_percentage, _tex_render.pixel_aspect_x,
                    _tex_render.pixel_aspect_y, _tex_render.filepath)
 _tex_orig_diffuse = {}
+def _tex_is_direct_color_image(sock):
+    if sock is None or not sock.is_linked:
+        return False
+    fn = sock.links[0].from_node
+    if fn.type == 'TEX_IMAGE' and getattr(fn, 'image', None) is not None:
+        cs = getattr(fn.image, 'colorspace_settings', None)
+        return not bool(getattr(cs, 'is_data', False))
+    return False
+
 def _tex_resolve_rgba(sock, depth=0):
-    if sock is None or depth > 6:
+    if sock is None or depth > 8:
         return None
     if not sock.is_linked:
         dv = getattr(sock, "default_value", None)
@@ -1027,6 +1277,8 @@ def _tex_resolve_rgba(sock, depth=0):
         return None
     fn = sock.links[0].from_node
     nt = fn.type
+    if nt == 'TEX_IMAGE':
+        return None
     if nt == 'VALTORGB' and getattr(fn, "color_ramp", None):
         elems = list(fn.color_ramp.elements)
         if elems:
@@ -1047,9 +1299,31 @@ def _tex_resolve_rgba(sock, depth=0):
                 c = _tex_resolve_rgba(inp, depth + 1)
                 if c is not None:
                     cols.append(c)
-        if cols:
-            n = len(cols)
-            return (sum(c[0] for c in cols) / n, sum(c[1] for c in cols) / n, sum(c[2] for c in cols) / n, 1.0)
+        if not cols:
+            return None
+        if len(cols) == 1:
+            return cols[0]
+        fac_inp = fn.inputs[0] if fn.inputs else None
+        fac = 0.5
+        if fac_inp is not None and not fac_inp.is_linked:
+            try:
+                fac = max(0.0, min(1.0, float(fac_inp.default_value)))
+            except (TypeError, ValueError):
+                fac = 0.5
+        c1, c2 = cols[0], cols[1]
+        if getattr(fn, "blend_type", "MIX") == 'MULTIPLY':
+            return (
+                max(0.0, min(1.0, c1[0] * (1.0 - fac) + (c1[0] * c2[0]) * fac)),
+                max(0.0, min(1.0, c1[1] * (1.0 - fac) + (c1[1] * c2[1]) * fac)),
+                max(0.0, min(1.0, c1[2] * (1.0 - fac) + (c1[2] * c2[2]) * fac)),
+                1.0,
+            )
+        return (
+            max(0.0, min(1.0, c1[0] * (1.0 - fac) + c2[0] * fac)),
+            max(0.0, min(1.0, c1[1] * (1.0 - fac) + c2[1] * fac)),
+            max(0.0, min(1.0, c1[2] * (1.0 - fac) + c2[2] * fac)),
+            1.0,
+        )
     for inp in fn.inputs:
         if getattr(inp, "type", "") == 'RGBA':
             c = _tex_resolve_rgba(inp, depth + 1)
@@ -1058,13 +1332,14 @@ def _tex_resolve_rgba(sock, depth=0):
     return None
 try:
     for _mat in bpy.data.materials:
-        if _mat.use_nodes and _mat.node_tree:
-            _has_img_tex = any(n.type == 'TEX_IMAGE' and getattr(n, 'image', None) is not None for n in _mat.node_tree.nodes)
-            if _has_img_tex:
-                continue
-            for _node in _mat.node_tree.nodes:
+        _mnt = getattr(_mat, 'node_tree', None)
+        if _mnt:
+            for _node in _mnt.nodes:
                 if _node.type == 'BSDF_PRINCIPLED' and 'Base Color' in _node.inputs:
-                    _bc = _tex_resolve_rgba(_node.inputs['Base Color'])
+                    _bc_inp = _node.inputs['Base Color']
+                    if _tex_is_direct_color_image(_bc_inp):
+                        break
+                    _bc = _tex_resolve_rgba(_bc_inp)
                     _dc = tuple(_mat.diffuse_color)
                     if _bc is not None and abs(_dc[0] - 0.8) < 0.02 and abs(_dc[1] - 0.8) < 0.02 and abs(_dc[2] - 0.8) < 0.02:
                         _tex_orig_diffuse[_mat.name] = _dc
@@ -1115,12 +1390,90 @@ finally:
 `;
 }
 
+export function orphansPurgeSnippet(): string {
+  return `
+try:
+    bpy.ops.outliner.orphans_purge(do_recursive=True)
+except Exception:
+    pass
+`;
+}
+
+export function isolatedWorkbenchRenderCode(
+  nodeId: string,
+  outPath: string,
+  graph: { id: string; parentId?: string | null; blenderObjectNames: string[] }[],
+  resolution = 384,
+): string {
+  const payload = JSON.stringify({ nodeId, outPath, graph, resolution });
+  return `
+import bpy, json as _iso_json
+from mathutils import Vector as _IsoVec
+_iso_req = _iso_json.loads(${JSON.stringify(payload)})
+_iso_sc = bpy.context.scene
+_iso_parent = {n["id"]: n.get("parentId") for n in _iso_req["graph"]}
+_iso_name_map = {nm: n["id"] for n in _iso_req["graph"] for nm in n.get("blenderObjectNames", [])}
+def _iso_in_subtree(obj):
+    cur = obj
+    seen = set()
+    nid = None
+    while cur is not None and cur.as_pointer() not in seen:
+        seen.add(cur.as_pointer())
+        t = cur.get("scene_node_id")
+        if isinstance(t, str) and t:
+            nid = t
+            break
+        if cur.name in _iso_name_map:
+            nid = _iso_name_map[cur.name]
+            break
+        cur = cur.parent
+    while nid:
+        if nid == _iso_req["nodeId"]:
+            return True
+        nid = _iso_parent.get(nid)
+    return False
+_iso_saved = [(o, o.hide_render) for o in _iso_sc.objects if o.type not in {"CAMERA", "LIGHT"}]
+_iso_orig = (_iso_sc.render.engine, _iso_sc.render.resolution_x, _iso_sc.render.resolution_y, _iso_sc.render.filepath)
+try:
+    for o, _ in _iso_saved:
+        o.hide_render = not _iso_in_subtree(o)
+    _iso_sc.render.engine = "BLENDER_WORKBENCH"
+    _iso_sc.render.resolution_x = _iso_req["resolution"]
+    _iso_sc.render.resolution_y = _iso_req["resolution"]
+    _iso_sc.render.filepath = _iso_req["outPath"]
+    bpy.ops.render.render(write_still=True)
+finally:
+    for o, hr in _iso_saved:
+        o.hide_render = hr
+    _iso_sc.render.engine, _iso_sc.render.resolution_x, _iso_sc.render.resolution_y, _iso_sc.render.filepath = _iso_orig
+`;
+}
+
+export function geometryHealthAuditCode(
+  graph: { id: string; parentId?: string | null; kind?: string; sceneRole?: string; blenderObjectNames: string[] }[],
+  phase?: string,
+): string {
+  const runtime = readFileSync(new URL("../../runtime/blender/geometry_health.py", import.meta.url), "utf8");
+  const request = JSON.stringify({ graph, ...(phase ? { phase } : {}) });
+  return `
+import json as _health_json, types as _health_types
+_health_mod = _health_types.ModuleType('scene_geometry_health')
+exec(compile(${JSON.stringify(runtime)}, '<scene-geometry-health>', 'exec'), _health_mod.__dict__)
+result["geometryHealth"] = _health_mod.audit_scene_health(_health_json.loads(${JSON.stringify(request)}))
+`;
+}
+
 export function assetPreflightRenderCode(
   glbPath: string,
   tilePaths: [string, string, string, string],
+  refCropEdgeMask64?: number[],
 ): string {
+  const normalizeRuntime = readFileSync(new URL("../../runtime/blender/asset_normalize.py", import.meta.url), "utf8");
+  const refEdgeJson = refCropEdgeMask64 && refCropEdgeMask64.length === 64 * 64
+    ? JSON.stringify(refCropEdgeMask64)
+    : "None";
   return `
-import bpy
+import bpy, json as _ap_json, types as _ap_types
 from mathutils import Vector
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -1129,6 +1482,20 @@ bpy.context.view_layer.update()
 
 scene = bpy.context.scene
 meshes = [o for o in scene.objects if o.type == 'MESH' and not o.hide_render]
+if not meshes:
+    raise RuntimeError("Asset preflight found no visible mesh geometry in GLB.")
+
+_norm_mod = _ap_types.ModuleType('scene_asset_normalize')
+exec(compile(${JSON.stringify(normalizeRuntime)}, '<scene-asset-normalize>', 'exec'), _norm_mod.__dict__)
+_norm_info = _norm_mod.normalize_imported_meshes(meshes)
+
+_yaw_info = None
+_ref_edge_flat = ${refEdgeJson === "None" ? "None" : `_ap_json.loads(${JSON.stringify(refEdgeJson)})`}
+if _norm_info is not None and _ref_edge_flat is not None:
+    import numpy as _ap_np
+    _ref_edge_2d = _ap_np.asarray(_ref_edge_flat, dtype=bool).reshape((64, 64))
+    _yaw_info = _norm_mod.estimate_best_yaw_turntable(_norm_info["points"], _ref_edge_2d)
+
 points = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
 if not points:
     raise RuntimeError("Asset preflight found no visible mesh geometry in GLB.")
@@ -1186,6 +1553,454 @@ result = {
     "aspectXZ": round(dx / max(dz, 1e-6), 3),
     "aspectYZ": round(dy / max(dz, 1e-6), 3),
     "tiles": ${JSON.stringify(tilePaths)},
+    **({
+        "debrisComponentsRemoved": _norm_info["debrisComponentsRemoved"],
+        "openBoundaryRatio": _norm_info["openBoundaryRatio"],
+        "isWatertight": _norm_info["isWatertight"],
+        "groundOffset": _norm_info["groundOffset"],
+    } if _norm_info is not None else {}),
+    **({
+        "bestYawDeg": _yaw_info["bestYawDeg"],
+        "bestYawRad": _yaw_info["bestYawRad"],
+        "yawConfidence": _yaw_info["confidence"],
+        "yawCandidates": _yaw_info["topCandidates"],
+    } if _yaw_info is not None else {}),
 }
+`;
+}
+
+export interface GeometryThumbnailTarget {
+  nodeId: string;
+  assetKind?: string;
+  descendantIds: string[];
+  objectNames: string[];
+  outputPath: string;
+  relativePath: string;
+}
+
+export function geometryThumbnailsCode(targets: GeometryThumbnailTarget[]): string {
+  if (!targets.length) return "";
+  return `
+try:
+    import os as _th_os
+    import math as _th_math
+    from mathutils import Vector as _ThVector
+    _th_targets = ${JSON.stringify(targets)}
+    _th_scene = bpy.context.scene
+    _th_prev_hide = [(o, o.hide_render) for o in _th_scene.objects]
+    _th_prev = (
+        _th_scene.render.engine,
+        _th_scene.camera,
+        _th_scene.render.resolution_x,
+        _th_scene.render.resolution_y,
+        _th_scene.render.resolution_percentage,
+        _th_scene.render.filepath,
+        _th_scene.render.image_settings.file_format,
+        _th_scene.render.image_settings.color_mode,
+        _th_scene.render.film_transparent,
+        _th_scene.render.use_border,
+        _th_scene.render.use_compositing,
+        _th_scene.use_nodes,
+        _th_scene.display.shading.light,
+        _th_scene.display.shading.color_type,
+        tuple(_th_scene.display.shading.single_color),
+        _th_scene.display.shading.background_type,
+        tuple(_th_scene.display.shading.background_color),
+        _th_scene.display.shading.show_xray,
+        _th_scene.display.shading.show_shadows,
+        _th_scene.display.shading.show_cavity,
+        _th_scene.view_settings.view_transform,
+        _th_scene.view_settings.look,
+        _th_scene.view_settings.exposure,
+        _th_scene.view_settings.gamma,
+    )
+    _th_cam_data = bpy.data.cameras.new("_UniThumbCamData")
+    _th_cam_obj = bpy.data.objects.new("_UniThumbCam", _th_cam_data)
+    _th_scene.collection.objects.link(_th_cam_obj)
+    _th_rendered = {}
+    _th_mesh_stats = {}
+    try:
+        def _th_resolve_node(obj):
+            cur = obj
+            while cur is not None:
+                nid = cur.get("scene_node_id")
+                if isinstance(nid, str) and nid:
+                    return nid
+                cur = cur.parent
+            return None
+
+        _th_by_node = {}
+        _th_by_name = {}
+        for _o in _th_scene.objects:
+            if _o == _th_cam_obj or _o.hide_render:
+                continue
+            if _o.type != 'MESH' and not (_o.type == 'EMPTY' and _o.instance_type == 'COLLECTION' and _o.instance_collection is not None):
+                continue
+            _th_by_name[_o.name] = _o
+            _nid = _th_resolve_node(_o)
+            if _nid:
+                _th_by_node.setdefault(_nid, []).append(_o)
+
+        _th_coll_bounds_cache = {}
+        def _th_collection_corners(coll):
+            key = coll.as_pointer()
+            if key in _th_coll_bounds_cache:
+                return _th_coll_bounds_cache[key]
+            pts = []
+            for _mo in coll.all_objects:
+                if _mo.type == 'MESH' and not _mo.hide_render and len(_mo.data.vertices):
+                    for _c in _mo.bound_box:
+                        pts.append(_mo.matrix_world @ _ThVector(_c))
+            if pts:
+                mn = _ThVector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+                mx = _ThVector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+                corners = [
+                    _ThVector((x, y, z))
+                    for x in (mn.x, mx.x) for y in (mn.y, mx.y) for z in (mn.z, mx.z)
+                ]
+            else:
+                corners = []
+            _th_coll_bounds_cache[key] = corners
+            return corners
+
+        _th_scene.render.engine = 'BLENDER_WORKBENCH'
+        _th_scene.display.shading.light = 'STUDIO'
+        _th_scene.display.shading.color_type = 'SINGLE'
+        _th_scene.display.shading.single_color = (0.86, 0.85, 0.90)
+        _th_scene.display.shading.background_type = 'VIEWPORT'
+        _th_scene.display.shading.background_color = (0.91, 0.89, 0.94)
+        _th_scene.display.shading.show_xray = False
+        _th_scene.display.shading.show_shadows = True
+        _th_scene.display.shading.show_cavity = True
+        try:
+            _th_scene.view_settings.view_transform = 'Standard'
+            _th_scene.view_settings.look = 'None'
+        except Exception:
+            pass
+        _th_scene.view_settings.exposure = 0.0
+        _th_scene.view_settings.gamma = 1.0
+        _th_scene.render.resolution_x = 448
+        _th_scene.render.resolution_y = 256
+        _th_scene.render.resolution_percentage = 100
+        _th_scene.render.image_settings.file_format = 'PNG'
+        _th_scene.render.image_settings.color_mode = 'RGBA'
+        _th_scene.render.film_transparent = True
+        _th_scene.render.use_border = False
+        _th_scene.render.use_compositing = False
+        _th_scene.use_nodes = False
+        _th_cam_data.type = 'PERSP'
+        _th_cam_data.lens = 50.0
+        _th_scene.camera = _th_cam_obj
+        _th_view_dir = _ThVector((1.0, -1.25, 0.72)).normalized()
+        _th_aspect = 448.0 / 256.0
+        _th_vfov = 2.0 * _th_math.atan(12.0 / 50.0)
+        _th_hfov = 2.0 * _th_math.atan(_th_math.tan(_th_vfov / 2.0) * _th_aspect)
+        _th_half_fov = min(_th_vfov, _th_hfov) * 0.5
+        _th_dg = bpy.context.evaluated_depsgraph_get()
+
+        def _th_obj_world_pts(_o):
+            _p = []
+            if _o.type == 'MESH' and len(_o.data.vertices):
+                _ev = _o.evaluated_get(_th_dg)
+                _mw = _ev.matrix_world
+                for _c in _ev.bound_box:
+                    _p.append(_mw @ _ThVector(_c))
+            elif _o.type == 'EMPTY' and _o.instance_type == 'COLLECTION' and _o.instance_collection is not None:
+                _mw = _o.matrix_world
+                for _c in _th_collection_corners(_o.instance_collection):
+                    _p.append(_mw @ _c)
+            return _p
+
+        def _th_pts_diag(_p):
+            if not _p:
+                return 0.0
+            _lo = _ThVector((min(p.x for p in _p), min(p.y for p in _p), min(p.z for p in _p)))
+            _hi = _ThVector((max(p.x for p in _p), max(p.y for p in _p), max(p.z for p in _p)))
+            return (_hi - _lo).length
+
+        for _item in _th_targets:
+            try:
+                _objs = []
+                _seen_ptrs = set()
+                for _did in _item["descendantIds"]:
+                    for _o in _th_by_node.get(_did, ()):
+                        _ptr = _o.as_pointer()
+                        if _ptr not in _seen_ptrs:
+                            _seen_ptrs.add(_ptr)
+                            _objs.append(_o)
+                for _oname in _item["objectNames"]:
+                    _o = _th_by_name.get(_oname)
+                    if _o is not None:
+                        _ptr = _o.as_pointer()
+                        if _ptr not in _seen_ptrs:
+                            _seen_ptrs.add(_ptr)
+                            _objs.append(_o)
+                if not _objs:
+                    continue
+
+                # Isolate a single representative prototype (or tight local cluster for merged scatter fields)
+                # so geometry review & asset cards show an unoccluded close-up rather than tiny dots.
+                _inst_objs = [o for o in _objs if o.type == 'EMPTY' and o.instance_type == 'COLLECTION' and o.instance_collection is not None]
+                _mesh_objs = [o for o in _objs if o.type == 'MESH' and len(o.data.vertices)]
+                _asset_kind = _item.get("assetKind")
+                _is_repeated_kind = _asset_kind in ("prototype", "procedural_asset", "procedural_scatter")
+                _render_objs = _objs
+                _is_rep_single = False
+                _is_merged_scatter_field = False
+                _component_count = None
+                _avg_component_faces = None
+                _cluster_pts = None
+                _instance_count = len(_inst_objs) if _inst_objs else len(_mesh_objs)
+
+                if len(_inst_objs) > 1:
+                    _best_inst = max(_inst_objs, key=lambda o: _th_pts_diag(_th_obj_world_pts(o)))
+                    _render_objs = [_best_inst]
+                    _is_rep_single = True
+                elif len(_mesh_objs) > 1 and (_is_repeated_kind or _asset_kind == "object"):
+                    _sample_step = max(1, len(_mesh_objs) // 80)
+                    _all_pts = []
+                    _best_mesh = None
+                    _best_diag = -1.0
+                    for _mo in _mesh_objs[::_sample_step]:
+                        _mp = _th_obj_world_pts(_mo)
+                        _all_pts.extend(_mp)
+                        _d = _th_pts_diag(_mp)
+                        if _d > _best_diag:
+                            _best_diag = _d
+                            _best_mesh = _mo
+                    _total_diag = _th_pts_diag(_all_pts)
+                    _ratio_thr = 3.2 if _is_repeated_kind else 6.0
+                    if _best_mesh is not None and _best_diag > 1e-4 and _total_diag > _best_diag * _ratio_thr:
+                        if _is_repeated_kind or _best_diag <= _total_diag * 0.25:
+                            _render_objs = [_best_mesh]
+                            _is_rep_single = True
+
+                # Detect wide merged scatter meshes (e.g. a 100m+ field of 1-triangle flowers joined into 1-3 MESH objects)
+                # and zoom the framing box onto a tight representative local cluster of loose islands instead of 300m away.
+                if _is_repeated_kind and not _inst_objs and _mesh_objs:
+                    _cand_mesh = min(
+                        (m for m in _render_objs if m.type == 'MESH' and len(m.data.vertices) > 0),
+                        key=lambda m: _th_pts_diag(_th_obj_world_pts(m)) or 1e9,
+                        default=None,
+                    )
+                    if _cand_mesh is not None:
+                        _cand_diag = _th_pts_diag(_th_obj_world_pts(_cand_mesh))
+                        if _cand_diag > 6.0:
+                            import bmesh as _th_bm_mod
+                            _cev = _cand_mesh.evaluated_get(_th_dg)
+                            _cmw = _cev.matrix_world
+                            _cme = _cev.to_mesh()
+                            try:
+                                _nv = len(_cme.vertices)
+                                _np = len(_cme.polygons)
+                                if _nv >= 12 and _np >= 4:
+                                    _bm = _th_bm_mod.new()
+                                    try:
+                                        _bm.from_mesh(_cme)
+                                        _bm.verts.ensure_lookup_table()
+                                        _bm.faces.ensure_lookup_table()
+                                        _bm.verts.index_update()
+                                        _visited_v = set()
+                                        _islands = []
+                                        # For very large merged meshes, start BFS from a bounded 1.8m window around
+                                        # a representative vertex so thumbnail inspection stays O(1) fast.
+                                        _seed_verts = list(_bm.verts)
+                                        _use_window = _nv > 24000
+                                        _win_center = None
+                                        if _use_window:
+                                            _stride = max(1, _nv // 2000)
+                                            _win_center = min(
+                                                (_cmw @ _bm.verts[i].co for i in range(0, _nv, _stride)),
+                                                key=lambda p: p.x * p.x + p.y * p.y,
+                                            )
+                                            _seed_verts = [
+                                                v for v in _bm.verts
+                                                if ((_cmw @ v.co) - _win_center).length <= 2.4
+                                            ][:12000]
+                                        for _sv in _seed_verts:
+                                            if _sv.index in _visited_v:
+                                                continue
+                                            _stack = [_sv]
+                                            _visited_v.add(_sv.index)
+                                            _comp_faces = set()
+                                            _ix0 = _iy0 = _iz0 = 1e18
+                                            _ix1 = _iy1 = _iz1 = -1e18
+                                            _v_count = 0
+                                            while _stack and _v_count < 4000:
+                                                _cv = _stack.pop()
+                                                _v_count += 1
+                                                _wp = _cmw @ _cv.co
+                                                if _wp.x < _ix0: _ix0 = _wp.x
+                                                if _wp.y < _iy0: _iy0 = _wp.y
+                                                if _wp.z < _iz0: _iz0 = _wp.z
+                                                if _wp.x > _ix1: _ix1 = _wp.x
+                                                if _wp.y > _iy1: _iy1 = _wp.y
+                                                if _wp.z > _iz1: _iz1 = _wp.z
+                                                for _lf in _cv.link_faces:
+                                                    _comp_faces.add(_lf.index)
+                                                for _le in _cv.link_edges:
+                                                    _ov = _le.other_vert(_cv)
+                                                    if _ov.index not in _visited_v:
+                                                        _visited_v.add(_ov.index)
+                                                        _stack.append(_ov)
+                                            if _comp_faces:
+                                                _ilo = _ThVector((_ix0, _iy0, _iz0))
+                                                _ihi = _ThVector((_ix1, _iy1, _iz1))
+                                                _idiag = (_ihi - _ilo).length
+                                                _ictr = (_ilo + _ihi) * 0.5
+                                                _islands.append((_idiag, len(_comp_faces), _ictr, _ilo, _ihi))
+                                            if len(_islands) >= 600:
+                                                break
+                                        if len(_islands) >= 4:
+                                            _sorted_diags = sorted(it[0] for it in _islands)
+                                            _med_diag = _sorted_diags[len(_sorted_diags) // 2]
+                                            if _med_diag > 1e-4 and _med_diag < _cand_diag * 0.15:
+                                                _is_merged_scatter_field = True
+                                                _is_rep_single = True
+                                                _total_sample_faces = sum(it[1] for it in _islands)
+                                                _avg_component_faces = round(_total_sample_faces / float(len(_islands)), 2)
+                                                _component_count = len(_islands) if not _use_window and len(_islands) < 600 else max(len(_islands), int(round(_np / max(_avg_component_faces, 1.0))))
+                                                # Pick a representative island (upper-middle face count, avoiding single outliers)
+                                                _by_faces = sorted(_islands, key=lambda it: (it[1], it[0]))
+                                                _anchor = _by_faces[min(len(_by_faces) - 1, int(len(_by_faces) * 0.75))]
+                                                _cluster_r = max(0.25, min(1.8, _med_diag * 4.5))
+                                                _neighbors = sorted(
+                                                    (it for it in _islands if (it[2] - _anchor[2]).length <= _cluster_r),
+                                                    key=lambda it: (it[2] - _anchor[2]).length,
+                                                )[:4]
+                                                if not _neighbors:
+                                                    _neighbors = [_anchor]
+                                                _cluster_pts = []
+                                                for _, _, _, _nlo, _nhi in _neighbors:
+                                                    _cluster_pts.append(_nlo)
+                                                    _cluster_pts.append(_nhi)
+                                                _render_objs = [_cand_mesh]
+                                    finally:
+                                        _bm.free()
+                            finally:
+                                _cev.to_mesh_clear()
+
+                _step = max(1, len(_render_objs) // 80)
+                _sample_objs = _render_objs[::_step]
+                _pts = list(_cluster_pts) if _cluster_pts else []
+                if not _pts:
+                    for _o in _sample_objs:
+                        _pts.extend(_th_obj_world_pts(_o))
+                if not _pts:
+                    continue
+
+                _th_counts = [0, 0, 0, 0]
+                def _th_accum_mesh(_mo, _counts):
+                    if _mo.type != 'MESH' or _mo.hide_render:
+                        return
+                    _ev = _mo.evaluated_get(_th_dg)
+                    _me = _ev.to_mesh()
+                    try:
+                        _fc = len(_me.polygons)
+                        _vc = len(_me.vertices)
+                        if _fc > 0:
+                            _counts[3] += 1
+                            _counts[0] += _fc
+                            _counts[1] += _vc
+                            _smooth_flags = [False] * _fc
+                            _me.polygons.foreach_get('use_smooth', _smooth_flags)
+                            _counts[2] += sum(1 for _sf in _smooth_flags if not _sf)
+                    finally:
+                        _ev.to_mesh_clear()
+
+                for _ro in _render_objs[:32]:
+                    if _ro.type == 'MESH':
+                        _th_accum_mesh(_ro, _th_counts)
+                    elif _ro.type == 'EMPTY' and _ro.instance_type == 'COLLECTION' and _ro.instance_collection is not None:
+                        for _co in _ro.instance_collection.all_objects:
+                            _th_accum_mesh(_co, _th_counts)
+                _proto_faces, _proto_verts, _flat_faces, _mesh_parts = _th_counts
+                if _proto_faces > 0:
+                    _stat_entry = {
+                        "prototypeFaceCount": int(_proto_faces),
+                        "prototypeVertCount": int(_proto_verts),
+                        "flatShadedRatio": round(_flat_faces / float(_proto_faces), 3),
+                        "instanceCount": int(_instance_count),
+                        "meshPartCount": int(_mesh_parts),
+                        "isRepresentativeSingle": bool(_is_rep_single),
+                    }
+                    if _is_merged_scatter_field:
+                        _stat_entry["isMergedScatterField"] = True
+                        if _component_count is not None:
+                            _stat_entry["componentCount"] = int(_component_count)
+                        if _avg_component_faces is not None:
+                            _stat_entry["avgComponentFaces"] = float(_avg_component_faces)
+                    _th_mesh_stats[_item["nodeId"]] = _stat_entry
+
+                _mn = _ThVector((min(p.x for p in _pts), min(p.y for p in _pts), min(p.z for p in _pts)))
+                _mx = _ThVector((max(p.x for p in _pts), max(p.y for p in _pts), max(p.z for p in _pts)))
+                _center = (_mn + _mx) * 0.5
+                _radius = max((_mx - _mn).length * 0.5, 0.03 if _is_merged_scatter_field else 0.05)
+                _dist = (_radius / max(_th_math.sin(_th_half_fov), 0.12)) * 1.04
+                _th_cam_obj.location = _center + _th_view_dir * _dist
+                _th_cam_obj.rotation_euler = (_center - _th_cam_obj.location).to_track_quat('-Z', 'Y').to_euler()
+                if _is_merged_scatter_field:
+                    _th_cam_data.clip_start = max(0.005, _dist - _radius * 3.0)
+                    _th_cam_data.clip_end = max(_dist + _radius * 4.5, _th_cam_data.clip_start + 0.5)
+                else:
+                    _th_cam_data.clip_start = max(0.01, _dist * 0.02)
+                    _th_cam_data.clip_end = max(1000.0, _dist * 20.0)
+
+                _keep = set(o.as_pointer() for o in _render_objs)
+                for _o, _ in _th_prev_hide:
+                    _o.hide_render = (_o != _th_cam_obj) and (_o.as_pointer() not in _keep)
+
+                _out = _item["outputPath"]
+                _th_os.makedirs(_th_os.path.dirname(_out), exist_ok=True)
+                _th_scene.render.filepath = _out
+                bpy.ops.render.render(write_still=True)
+                if _th_os.path.isfile(_out) and _th_os.path.getsize(_out) > 100:
+                    _th_rendered[_item["nodeId"]] = _item["relativePath"]
+            except Exception:
+                pass
+        if isinstance(result, dict):
+            result["geometryThumbnails"] = _th_rendered
+            if _th_mesh_stats:
+                result["nodeMeshStats"] = _th_mesh_stats
+    finally:
+        for _o, _h in _th_prev_hide:
+            _o.hide_render = _h
+        (
+            _th_scene.render.engine,
+            _th_scene.camera,
+            _th_scene.render.resolution_x,
+            _th_scene.render.resolution_y,
+            _th_scene.render.resolution_percentage,
+            _th_scene.render.filepath,
+            _th_scene.render.image_settings.file_format,
+            _th_scene.render.image_settings.color_mode,
+            _th_scene.render.film_transparent,
+            _th_scene.render.use_border,
+            _th_scene.render.use_compositing,
+            _th_scene.use_nodes,
+            _th_scene.display.shading.light,
+            _th_scene.display.shading.color_type,
+            _th_sc,
+            _th_scene.display.shading.background_type,
+            _th_bc,
+            _th_scene.display.shading.show_xray,
+            _th_scene.display.shading.show_shadows,
+            _th_scene.display.shading.show_cavity,
+            _th_vt,
+            _th_look,
+            _th_scene.view_settings.exposure,
+            _th_scene.view_settings.gamma,
+        ) = _th_prev
+        _th_scene.display.shading.single_color = _th_sc
+        _th_scene.display.shading.background_color = _th_bc
+        try:
+            _th_scene.view_settings.view_transform = _th_vt
+            _th_scene.view_settings.look = _th_look
+        except Exception:
+            pass
+        bpy.data.objects.remove(_th_cam_obj, do_unlink=True)
+        bpy.data.cameras.remove(_th_cam_data)
+except Exception:
+    pass
 `;
 }

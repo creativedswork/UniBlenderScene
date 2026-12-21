@@ -381,3 +381,192 @@ test("Task 4: referenceCamerasCode guards shift_x/shift_y, texturedReferenceRend
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Task 5: procedural_asset routes trees/shrubs/boulders to Blender without Provider and planPatch clears old strategies on downgrade", async () => {
+  const root = mkdtempSync(join(tmpdir(), "v5-procedural-asset-"));
+  const oldRefRoots = process.env.LOCAL_REFERENCE_ROOTS;
+  process.env.LOCAL_REFERENCE_ROOTS = root;
+  try {
+    const refPath = join(root, "valley.png");
+    const cropPath = join(root, "tree-crop.png");
+    const png1x1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfWQAAAAASUVORK5CYII=", "base64");
+    writeFileSync(refPath, png1x1);
+    writeFileSync(cropPath, png1x1);
+    let lastCode = "";
+    const fakeBlender: BlenderExecutor = {
+      async execute(code) {
+        lastCode = code;
+        for (const m of code.matchAll(/save_as_mainfile\(filepath=("([^"]+)"|'([^']+)')\)/g)) {
+          const out = m[2] ?? m[3];
+          if (out) writeFileSync(out, "BLEND");
+        }
+        return { objectCount: 2, objects: [] };
+      },
+    };
+    const store = new SceneStore(root, fakeBlender);
+    const created = store.create("Build valley with broadleaf trees and boulders", { local_path: refPath, name: "valley.png" });
+    await store.settled();
+    const baseGraph = [
+      { id: "terrain", label: "Valley Terrain", kind: "object" as const, parentId: null, sceneRole: "terrain" as const, blenderObjectNames: ["Terrain"], description: "Meadow slope" },
+      { id: "broadleaf", label: "Broadleaf Tree", kind: "object" as const, parentId: null, sceneRole: "subject" as const, blenderObjectNames: ["Tree_Broadleaf"], description: "Stylized branching tree" },
+      { id: "boulder", label: "Boulder", kind: "object" as const, parentId: null, sceneRole: "subject" as const, blenderObjectNames: ["Boulder"], description: "Rounded rock" },
+    ];
+    const basePlan = {
+      summary: "Valley with trees and boulders",
+      referenceMode: "reconstruction" as const,
+      referenceConsistency: "strict_euclidean" as const,
+      criteria: [{ id: "c1", description: "Trees match silhouette", severity: "blocker" as const }],
+      steps: ["Build geometry"],
+      graph: baseGraph,
+      relations: [],
+      referenceAnchors: [
+        { id: "broadleaf", description: "Broadleaf tree on slope", targetBox: [0.2, 0.3, 0.4, 0.7] as [number, number, number, number] },
+        { id: "boulder", description: "Rounded foreground boulder", targetBox: [0.1, 0.6, 0.25, 0.78] as [number, number, number, number] },
+      ],
+      referenceChecks: [
+        { id: "v1-tree", reference: "reference" as const, nodeId: "broadleaf", kind: "box" as const, targetBox: [0.2, 0.3, 0.4, 0.7] as [number, number, number, number], tolerance: 0.15 },
+      ],
+      workflow: {
+        stages: [
+          { name: "geometry" as const, criterionIds: ["c1"], budget: 3 },
+          { name: "composition" as const, criterionIds: ["c1"], budget: 2 },
+          { name: "final" as const, criterionIds: ["c1"], budget: 1 },
+        ],
+      },
+    };
+
+    // procedural_asset cannot be used on continuous terrain
+    assert.throws(() => store.plan(created.id, {
+      ...basePlan,
+      assets: [
+        { nodeId: "terrain", kind: "procedural_asset", reason: "Bad terrain route" },
+        { nodeId: "broadleaf", kind: "procedural_asset", reason: "Procedural branching tree" },
+        { nodeId: "boulder", kind: "procedural_asset", reason: "Procedural rock" },
+      ],
+    }), /procedural_asset.*cannot use continuous/i);
+
+    // Valid plan: broadleaf as procedural_asset (NO Provider required), boulder starts as prototype
+    store.plan(created.id, {
+      ...basePlan,
+      assets: [
+        { nodeId: "terrain", kind: "structure", reason: "Continuous terrain" },
+        { nodeId: "broadleaf", kind: "procedural_asset", reason: "Blender procedural branching tree" },
+        { nodeId: "boulder", kind: "prototype", reason: "Initial prototype" },
+      ],
+    });
+    const sceneAfterPlan = store.get(created.id);
+    sceneAfterPlan.planOverlayInspected = true;
+    store.reviewGraph(created.id, {
+      checks: [
+        { id: "coverage", passed: true, evidence: "ok" },
+        { id: "hierarchy", passed: true, evidence: "ok" },
+        { id: "spatial", passed: true, evidence: "ok" },
+        { id: "stage_checklists", passed: true, evidence: "ok" },
+      ],
+      referenceEvidence: [{ reference: "reference", observation: "Verified" }],
+    });
+
+    // Record a strategy + preflight on boulder, then downgrade boulder to procedural_asset via planPatch
+    const glbPath = join(root, created.id, "inputs", "boulder.glb");
+    mkdirSync(join(root, created.id, "inputs"), { recursive: true });
+    const jsonBytes = Buffer.from('{"asset":{"version":"2.0"}} ');
+    const glb = Buffer.alloc(20 + jsonBytes.length);
+    glb.write("glTF", 0); glb.writeUInt32LE(2, 4); glb.writeUInt32LE(glb.length, 8);
+    glb.writeUInt32LE(jsonBytes.length, 12); glb.writeUInt32LE(0x4e4f534a, 16);
+    jsonBytes.copy(glb, 20);
+    writeFileSync(glbPath, glb);
+    store.recordAsset(created.id, {
+      nodeId: "boulder",
+      providers: ["mcp__tripo_studio__tripo_image_to_model"],
+      provider: "mcp__tripo_studio__tripo_image_to_model",
+      taskId: "task-boulder-1",
+      artifactPath: glbPath,
+      evidence: "Initial Tripo rock",
+    });
+    const currentScene = store.get(created.id);
+    currentScene.assetPreflights = { boulder: { file: "assets/boulder-preflight.png", sha256: "abc", meshCount: 1, polygonCount: 200, openBoundaryRatio: 0.14, isWatertight: false } };
+
+    store.planPatch(created.id, {
+      expectedIteration: currentScene.iteration,
+      expectedPhase: "geometry",
+      expectedStatus: "edit",
+      expectedUpdatedAt: currentScene.updatedAt,
+      requestId: "patch-boulder-procedural",
+      feedback: "Switch boulder to Blender procedural_asset after thin-shell preflight and refine terrain polygon flanks",
+      sourceGapIds: ["preflight-boulder"],
+      additionalBudget: 1,
+      replaceAssets: [{ nodeId: "boulder", kind: "procedural_asset", reason: "Switched to procedural Blender rock" }],
+      upsertReferenceChecks: [
+        { id: "v1-boulder", reference: "reference", nodeId: "boulder", kind: "box", targetBox: [0.1, 0.6, 0.25, 0.78], tolerance: 0.12 },
+      ],
+      upsertReferenceInventory: [
+        {
+          reference: "reference",
+          elements: [
+            {
+              id: "el-broadleaf",
+              label: "Broadleaf tree",
+              visualTraits: "Rounded broadleaf tree on slope",
+              layer: "midground",
+              targetBox: [0.2, 0.3, 0.4, 0.7],
+              nodeId: "broadleaf",
+            },
+            {
+              id: "el-boulder",
+              label: "Foreground boulder",
+              visualTraits: "Rounded mossy foreground rock",
+              layer: "foreground",
+              targetBox: [0.1, 0.6, 0.25, 0.78],
+              nodeId: "boulder",
+            },
+            {
+              id: "hill-left-flank",
+              label: "Left ridge flank",
+              visualTraits: "Pale blue serrated distant ridge to the left of the castle",
+              layer: "background",
+              targetBox: [0.0, 0.46, 0.28, 0.62],
+              targetPolygon: [[0.0, 0.56], [0.12, 0.46], [0.28, 0.54], [0.28, 0.62], [0.0, 0.62]],
+              nodeId: "terrain",
+            },
+            {
+              id: "hill-right-flank",
+              label: "Right ridge flank",
+              visualTraits: "Pale blue serrated distant ridge to the right of the windmill",
+              layer: "background",
+              targetBox: [0.72, 0.48, 1.0, 0.62],
+              targetPolygon: [[0.72, 0.54], [0.88, 0.48], [1.0, 0.52], [1.0, 0.62], [0.72, 0.62]],
+              nodeId: "terrain",
+            },
+          ],
+        },
+      ],
+    });
+    const patched = store.get(created.id);
+    assert.equal(patched.assetStrategies?.some((s) => s.nodeId === "boulder"), false, "Downgrading to procedural_asset must remove stale provider strategy");
+    assert.equal(patched.assetPreflights?.boulder, undefined, "Downgrading to procedural_asset must clear stale preflight");
+    assert.equal(patched.plan?.assets?.find((a) => a.nodeId === "boulder")?.kind, "procedural_asset");
+    const refInv = patched.plan?.referenceInventory?.find((inv) => inv.reference === "reference");
+    assert.equal(refInv?.elements.find((e) => e.id === "hill-left-flank")?.targetPolygon?.length, 5, "targetPolygon must be preserved on referenceInventory element");
+    assert.equal(refInv?.elements.find((e) => e.id === "hill-right-flank")?.targetPolygon?.length, 5, "Second split region targetPolygon for same nodeId must be preserved");
+
+    // Approve plan patch and verify scene_edit succeeds with ZERO provider strategies required!
+    patched.planOverlayInspected = true;
+    store.reviewGraph(created.id, {
+      checks: [
+        { id: "coverage", passed: true, evidence: "ok" },
+        { id: "hierarchy", passed: true, evidence: "ok" },
+        { id: "spatial", passed: true, evidence: "ok" },
+        { id: "stage_checklists", passed: true, evidence: "ok" },
+      ],
+      referenceEvidence: [{ reference: "reference", observation: "Verified patch" }],
+    });
+    store.edit(created.id, "# Build procedural trees & boulder");
+    await store.settled();
+    assert.ok(lastCode.length > 0, "Edit succeeded without requiring provider strategies for procedural_asset nodes");
+    assert.ok(lastCode.includes("_UniThumbCam") && lastCode.includes("geometryThumbnails"), "Geometry edit must emit Blender Workbench per-object thumbnail rendering");
+  } finally {
+    if (oldRefRoots === undefined) delete process.env.LOCAL_REFERENCE_ROOTS;
+    else process.env.LOCAL_REFERENCE_ROOTS = oldRefRoots;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -107,29 +107,37 @@ requires user approval. Holons do not reconcile incompatible object versions.
 3. **Freeze and verify the target.** Read planning and the applicable asset,
    reference-check and relation guidance. Select only relevant domain Skills;
    they supply techniques while this Skill owns execution. Use `images=reference_grid`
-   to read accurate normalized boxes/polygons before `scene_plan`. Submit `scene_plan`,
+   to read accurate normalized boxes/polygons before `scene_plan`. Submit `scene_plan`
+   with `layout → geometry → composition → materials_base → lighting_base → appearance → final`,
    inspect `images=plan_overlay` to verify every box, silhouette polygon and
    appearance target aligns with the reference, then independently inspect the
    latest stored plan with `scene_plan_review` after every successful submission.
    Fix omissions, mis-aligned boxes and failed verification before generation.
-   Resolve every required asset (and inspect `images=asset_preflight` with
-   `scopeNodeId` to reject bad GLBs before assembly) before the first assembly
-   edit; a Provider download is an asset substep, not completion of the scene.
+   When starting in `layout`, build the lightweight 3D proxy blockout first before
+   generating external 3D Provider assets; resolve every required Provider asset
+   (and inspect `images=asset_preflight` with `scopeNodeId` to reject bad GLBs)
+   upon entering `geometry` before the first geometry assembly edit. A Provider
+   download is an asset substep, not completion of the scene.
 4. **Build or refine.** Read Blender code guidance and selected technique
    procedures. Use `scene_edit.code` for structural changes, or `tweaks` for
    supported numeric changes to existing transforms, unlinked material/world
    inputs, light settings or exposure. Use Blender units and radians.
-   The first edit locks camera intrinsics/horizon and builds a complete
-   recognizable proxy/blockout with every major subject and named camera
-   (Camera-First); later edits preserve unrelated geometry and use flat
-   semantic base colors where helpful to catch facade/proportion errors early.
-   Tag directly mapped objects with `obj["scene_node_id"]`, and update mappings
-   and planned/built/hidden status through `scene_graph`. IDs remain stable
-   unless extended via `scene_plan_patch`; `built` means visible mesh intended
-   for export.
+   In `layout` (1–2 rounds), perform a **Camera-First Proxy Blockout**: lock rough
+   paired camera lens/elevation/pitch/horizon alongside coarse massing proxies and
+   rough ground for every major subject (`obj["scene_node_id"]`, optionally running
+   `scene_optimize(optimizeCameras=true)`), without spending rounds on fine detail
+   or Provider GLBs. Passing `layout` auto-advances to `geometry` and freezes
+   `scene.layoutAnchors` (authoritative world dimensions, `minZ`, camera distance
+   and `facingYawDeg`, readable in Python via `scene_utils.get_layout_anchor(node_id)`).
+   In `geometry`, preserve the anchored layout scale/orientation while replacing
+   proxies with verified high-fidelity assets (`asset_preflight`, multi-mesh
+   architecture, and `local_crops`); update mappings and planned/built/hidden
+   status through `scene_graph`. IDs remain stable unless extended via
+   `scene_plan_patch`; `built` means visible mesh intended for export.
 5. **Inspect and review.** Poll metadata until completion, then inspect the new
    render once. Use review guidance for exact inspection/criterion bindings,
-   local crops, paired views, node checklists, measurements and relations.
+   local crops, paired views, node checklists, measurements, `depth_diff`
+   3D depth/skyline residuals in composition, and relations.
    In world mode, review the first shared layout from above and at ground level.
    Use the structural preview when the main render leaves layout unclear.
    Recheck geometry views after each edit, including affected dependencies.
@@ -157,15 +165,28 @@ requires user approval. Holons do not reconcile incompatible object versions.
 
 ## Preserve stages, budgets and evidence
 
-Planning establishes the target. Geometry corrects large forms and local detail
-with multi-view regression; composition verifies global layout, cameras and
-occlusion. After structural approval, use `materials_base` → `lighting_base` →
+Planning establishes the target. **Layout** (1–2 rounds) builds a lightweight
+Camera-First 3D proxy blockout (coarse terrain, massing boxes and rough paired
+cameras) to anchor real-world dimensions, ground elevation, depth order and
+camera-facing angles (`scene.layoutAnchors`) before Provider GLB generation or
+fine modeling, auto-advancing directly to `geometry` on pass (pausing only on
+budget exhaustion with unresolved layout blockers). **Geometry** reads
+`scene_utils.get_layout_anchor(node_id)` and builds/verifies individual 3D
+models and assets (watertight GLBs via `asset_preflight`, clean multi-mesh
+articulation, geometry health, and per-object `local_crops` fidelity) without
+chasing whole-scene depth heatmaps or multi-camera perspective framing;
+**composition** assembles the verified models in 3D space, solves cameras, terrain
+relief, occlusion, all-view `alignment` and `depth_diff`, and presents the
+structural preview for user confirmation. When composition discovers a defective
+individual model (`macro_geometry`), use bounded backpropagation (`scene_revise`
+on the affected `scopeNodeIds`) to repair that asset in `geometry` and return
+directly to `composition`. After structural approval, use `materials_base` → `lighting_base` →
 `appearance` → final: semantic material regions first, basic lighting next,
 then material/light refinement together. Read appearance workflow for phase
 permissions, dual render inspection and global regression checks. Do not add
 surface detail to conceal failed large forms.
 
-Geometry/composition use gray work evidence. Appearance stages/final use
+Layout/geometry/composition use gray work evidence. Appearance stages/final use
 appearance renders. Work previews do not advance stages or spend edit rounds.
 `awaiting_review` uses preserved checkpoint evidence; passing composition has
 purpose `confirmation`. Completed/best-effort delivery uses the selected best
